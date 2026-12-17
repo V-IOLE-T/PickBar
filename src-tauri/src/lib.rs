@@ -408,9 +408,9 @@ fn show_capture_window(app: AppHandle, state: State<'_, AppState>) {
         .lock()
         .unwrap()
         .as_ref()
-        .map(|s| (s.origin_x, s.origin_y, s.width, s.height));
-    if let Some((ox, oy, w, h)) = bounds {
-        windows::position_capture_window(&app, ox, oy, w, h);
+        .map(|s| (s.origin_x, s.origin_y, s.width, s.height, s.scale));
+    if let Some((ox, oy, w, h, scale)) = bounds {
+        windows::position_capture_window(&app, ox, oy, w, h, scale);
     }
 }
 
@@ -803,7 +803,13 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let sess = capture_virtual_screen()?;
     let capture_ms = t0.elapsed().as_millis();
-    let (ox, oy, w, h) = (sess.origin_x, sess.origin_y, sess.width, sess.height);
+    let (ox, oy, w, h, scale) = (
+        sess.origin_x,
+        sess.origin_y,
+        sess.width,
+        sess.height,
+        sess.scale,
+    );
     app.state::<AppState>()
         .diag
         .push(&format!("screen_capture {}x{} in {}ms", w, h, capture_ms));
@@ -830,7 +836,7 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(260)).await;
         if let Some(win) = app_fb.get_webview_window("capture") {
             if !win.is_visible().unwrap_or(false) {
-                windows::position_capture_window(&app_fb, ox, oy, w, h);
+                windows::position_capture_window(&app_fb, ox, oy, w, h, scale);
             }
         }
     });
@@ -929,6 +935,34 @@ fn register_input_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(),
         }
     })
     .map_err(|e| format!("注册独立查词快捷键 {} 失败: {}", trimmed, e))
+}
+
+/// Global Escape handler: cancels an active screenshot overlay regardless of
+/// whether the borderless/skip-taskbar capture window has keyboard focus (on
+/// macOS its keydown listener may not receive keys when the global hotkey fired
+/// while another app had focus). No-op when no capture session is active.
+fn register_escape_cancel(app: &AppHandle) {
+    let gs = app.global_shortcut();
+    let _ = gs.on_shortcut("Escape", move |app, _shortcut, event| {
+        if event.state() != ShortcutState::Pressed {
+            return;
+        }
+        let has_capture = app
+            .state::<AppState>()
+            .active_capture
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if has_capture {
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                *app_handle.state::<AppState>().active_capture.lock().unwrap() = None;
+                if let Some(w) = app_handle.get_webview_window("capture") {
+                    let _ = w.destroy();
+                }
+            });
+        }
+    });
 }
 
 fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1116,6 +1150,7 @@ pub fn run() {
             setup_tray(&handle, cfg.enabled)?;
 
             // Register fallback manual shortcut, screenshot OCR shortcut & standalone quick input shortcut
+            register_escape_cancel(&handle);
             let _ = register_manual_shortcut(&handle, "", &cfg.shortcut);
             if cfg.capture_shortcut.trim() != cfg.shortcut.trim() {
                 let _ = register_capture_shortcut(&handle, "", &cfg.capture_shortcut);

@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 const BMP_HEADER_LEN: usize = 54;
 
+fn default_scale() -> f32 { 1.0 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenCaptureSession {
@@ -17,6 +19,10 @@ pub struct ScreenCaptureSession {
     pub width: u32,
     /// Virtual screen height in physical pixels
     pub height: u32,
+    /// Physical-pixel / logical-point ratio of the captured display (2 on Retina, 1 on external).
+    /// The overlay window is sized in logical points (width/scale) while crop coordinates stay physical.
+    #[serde(default = "default_scale")]
+    pub scale: f32,
     /// Zero-base64 custom protocol URL served directly from Rust memory (50ms 4K instant freeze)
     pub preview_url: String,
     /// Ready-to-serve raw preview image bytes (32-bit top-down BMP on Windows, PNG on macOS)
@@ -388,11 +394,22 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
         _ => return Err("不支持的 macOS 截屏像素格式".to_string()),
     };
 
+    // `width`/`height` from CGDisplay bounds are LOGICAL points; the decoded PNG is
+    // PHYSICAL pixels (2x on Retina, 1x on external). Derive the real scale from
+    // their ratio so the overlay can be sized in logical points while crop stays in
+    // physical pixels. This fixes the "zoomed-in 2x" overlay on the Retina main screen.
+    let scale = if width > 0 {
+        (info.width as f32 / width as f32).max(1.0)
+    } else {
+        1.0
+    };
+
     Ok(ScreenCaptureSession {
         origin_x,
         origin_y,
         width: info.width,
         height: info.height,
+        scale,
         preview_url: next_preview_url(),
         preview_bytes: png_bytes,
         preview_mime: "image/png",
@@ -425,6 +442,7 @@ mod tests {
             origin_y: 0,
             width: w,
             height: h,
+            scale: 1.0,
             preview_url: "http://pickbarcap.localhost/preview?seq=1".to_string(),
             preview_bytes: bmp,
             preview_mime: "image/bmp",

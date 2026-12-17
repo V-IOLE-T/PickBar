@@ -414,6 +414,7 @@ pub fn position_capture_window(
     origin_y: i32,
     width: u32,
     height: u32,
+    scale: f32,
 ) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -450,21 +451,26 @@ pub fn position_capture_window(
 
         #[cfg(target_os = "macos")]
         {
-            // The captured PNG is in logical points (screencapture -R). Tauri/tao
-            // positions macOS windows via setFrameTopLeftPoint(NSPoint(x, main_h - y)),
+            // `width`/`height` are PHYSICAL pixels (decoded PNG), while macOS window
+            // coordinates and CoreGraphics display bounds are LOGICAL points. Convert
+            // the physical size back to logical points by dividing by the display's
+            // scale (2x Retina main screen, 1x external monitor). Passing physical
+            // pixels as logical points enlarged the overlay 2x on the Retina screen.
+            let scale = if scale > 0.0 { scale } else { 1.0 };
+            let logical_w = ((width as f32 / scale).round() as u32).max(1);
+            let logical_h = ((height as f32 / scale).round() as u32).max(1);
+            // Tauri/tao positions macOS windows via setFrameTopLeftPoint(NSPoint(x, main_h - y)),
             // so a raw Quartz origin_y only lines up on the main display. On a
-            // secondary monitor (e.g. origin_y=-44, h=1080) it would drift. Convert
-            // the Quartz bottom-left origin into the value tao expects by solving
-            // frame.origin.y = main_h - pass_y - height == origin_y.
-            // Use logical points so the overlay matches the capture 1:1 (PhysicalSize
-            // would be divided by the Retina scale factor and shrink by half).
+            // secondary monitor (e.g. origin_y=-44) it would drift. Convert the
+            // Quartz bottom-left origin into the value tao expects by solving
+            // frame.origin.y = main_h - pass_y - logical_h == origin_y.
             let main_h = core_graphics::display::CGDisplay::main()
                 .bounds()
                 .size
                 .height as i32;
-            let pass_y = main_h - origin_y - height as i32;
+            let pass_y = main_h - origin_y - logical_h as i32;
             let _ = win.set_position(LogicalPosition::new(origin_x, pass_y));
-            let _ = win.set_size(LogicalSize::new(width, height));
+            let _ = win.set_size(LogicalSize::new(logical_w, logical_h));
             let _ = win.set_always_on_top(true);
             let _ = win.show();
             let _ = win.set_focus();
