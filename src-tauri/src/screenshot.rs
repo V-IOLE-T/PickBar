@@ -262,10 +262,81 @@ fn capture_windows() -> Result<ScreenCaptureSession, String> {
 }
 
 #[cfg(target_os = "macos")]
+/// Strip the pHYs (physical pixel dimensions) chunk from a PNG so browsers render
+/// it at 1:1 CSS pixels instead of scaling by the DPI metadata. Retina screenshots
+/// carry pHYs=144dpi which WKWebView scales up, causing the "zoomed-in" overlay.
+fn strip_png_dpi(png_bytes: &[u8]) -> Vec<u8> {
+    if png_bytes.len() < 8 {
+        return png_bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(png_bytes.len());
+    out.extend_from_slice(&png_bytes[..8]); // signature
+    let mut pos = 8usize;
+    while pos + 8 <= png_bytes.len() {
+        let len = u32::from_be_bytes([
+            png_bytes[pos],
+            png_bytes[pos + 1],
+            png_bytes[pos + 2],
+            png_bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &png_bytes[pos + 4..pos + 8];
+        let chunk_end = pos + 12 + len;
+        if chunk_end > png_bytes.len() {
+            // Malformed/truncated: keep the remainder verbatim.
+            out.extend_from_slice(&png_bytes[pos..]);
+            break;
+        }
+        // Skip pHYs (DPI) and sRGB/gAMA/cHRM colour-adjustment chunks that can
+        // shift appearance; keep everything else (IHDR/IDAT/IEND/tEXt).
+        if chunk_type != b"pHYs" {
+            out.extend_from_slice(&png_bytes[pos..chunk_end]);
+        }
+        pos = chunk_end;
+        if chunk_type == b"IEND" {
+            break;
+        }
+    }
+    out
+}
+
 fn capture_macos() -> Result<ScreenCaptureSession, String> {
+    // Compute the union bounding box of ALL active displays in logical points.
+    // Displays can sit at negative coordinates (e.g. a monitor left of the Mac),
+    // so we must not assume origin (0,0) — that was why the secondary monitor
+    // was never captured. `-m` captured only the main monitor; `-R` captures an
+    // explicit virtual-desktop rectangle spanning every display.
+    let (origin_x, origin_y, width, height) = {
+        use core_graphics::display::CGDisplay;
+        let displays = CGDisplay::active_displays()
+            .map_err(|e| format!("获取显示器列表失败: {:?}", e))?;
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for id in displays {
+            let b = CGDisplay::new(id).bounds();
+            let x = b.origin.x as i32;
+            let y = b.origin.y as i32;
+            let w = b.size.width as i32;
+            let h = b.size.height as i32;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x.saturating_add(w));
+            max_y = max_y.max(y.saturating_add(h));
+        }
+        if min_x == i32::MAX {
+            return Err("未找到可用的显示器".to_string());
+        }
+        (min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32)
+    };
+
     let tmp = std::env::temp_dir().join(format!("pickbar_shot_{}.png", uuid::Uuid::new_v4()));
+    // screencapture -R takes LOGICAL point coordinates (x,y,w,h) relative to the
+    // global desktop origin, and spans all monitors in that rectangle. Output is
+    // 1:1 logical pixels with no Retina 2x inflation.
+    let rect = format!("{},{},{},{}", origin_x, origin_y, width, height);
     let status = std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-m", tmp.to_str().unwrap_or("")])
+        .args(["-x", "-R", &rect, tmp.to_str().unwrap_or("")])
         .status()
         .map_err(|e| format!("调用 macOS screencapture 失败: {}", e))?;
 
@@ -274,8 +345,10 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
         return Err("截屏未授权或已取消，请在「系统设置 → 隐私与安全性 → 录屏」勾选 PickBar".to_string());
     }
 
-    let png_bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+    let png_raw = std::fs::read(&tmp).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&tmp);
+    // Remove DPI metadata so WKWebView renders the overlay at 1:1 (no zoom).
+    let png_bytes = strip_png_dpi(&png_raw);
 
     let decoder = png::Decoder::new(Cursor::new(&png_bytes));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
@@ -296,8 +369,8 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
     };
 
     Ok(ScreenCaptureSession {
-        origin_x: 0,
-        origin_y: 0,
+        origin_x,
+        origin_y,
         width: info.width,
         height: info.height,
         preview_url: next_preview_url(),
