@@ -1,6 +1,6 @@
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Theme, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 /// Detect the real OS light/dark theme directly from OS settings (avoids WebView2 transparent window reporting light).
@@ -450,8 +450,13 @@ pub fn position_capture_window(
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = win.set_position(PhysicalPosition::new(origin_x, origin_y));
-            let _ = win.set_size(PhysicalSize::new(width, height));
+            // The captured PNG is in logical points (screencapture -R with logical
+            // coords), and the frontend maps selection rects 1:1 against it. On macOS
+            // Tauri divides PhysicalSize by the display scale factor, which would
+            // shrink the overlay to half size on Retina and misalign it with the
+            // captured image. Use logical points so the overlay matches the capture.
+            let _ = win.set_position(LogicalPosition::new(origin_x, origin_y));
+            let _ = win.set_size(LogicalSize::new(width, height));
             let _ = win.set_always_on_top(true);
             let _ = win.show();
             let _ = win.set_focus();
