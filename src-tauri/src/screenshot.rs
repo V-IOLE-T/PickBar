@@ -300,40 +300,60 @@ fn strip_png_dpi(png_bytes: &[u8]) -> Vec<u8> {
 }
 
 fn capture_macos() -> Result<ScreenCaptureSession, String> {
-    // Compute the union bounding box of ALL active displays in logical points.
-    // Displays can sit at negative coordinates (e.g. a monitor left of the Mac),
-    // so we must not assume origin (0,0) — that was why the secondary monitor
-    // was never captured. `-m` captured only the main monitor; `-R` captures an
-    // explicit virtual-desktop rectangle spanning every display.
+    // Capture the display that currently contains the mouse cursor, instead of a
+    // single window spanning the whole virtual desktop. A window that crosses two
+    // displays with different DPI (e.g. a 2x Retina built-in screen + a 1x
+    // external monitor) renders and receives mouse events incorrectly on macOS.
+    // Capturing one display at a time keeps the overlay on a single display with a
+    // uniform scale factor — so the secondary monitor works and there is no zoom.
     let (origin_x, origin_y, width, height) = {
         use core_graphics::display::CGDisplay;
+        use core_graphics::event::CGEvent;
+        use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+        // CGEvent::new with the HID system state returns the latest input event;
+        // its location is the current mouse position in global display coordinates.
+        let mouse = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+            .ok()
+            .and_then(|src| CGEvent::new(src).ok())
+            .map(|e| e.location());
+
         let displays = CGDisplay::active_displays()
             .map_err(|e| format!("获取显示器列表失败: {:?}", e))?;
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        for id in displays {
-            let b = CGDisplay::new(id).bounds();
+
+        // Find the display containing the mouse; fall back to the main display.
+        let mut chosen: Option<(i32, i32, u32, u32)> = None;
+        let mut main_bounds: Option<(i32, i32, u32, u32)> = None;
+        for id in &displays {
+            let d = CGDisplay::new(*id);
+            let b = d.bounds();
             let x = b.origin.x as i32;
             let y = b.origin.y as i32;
-            let w = b.size.width as i32;
-            let h = b.size.height as i32;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x.saturating_add(w));
-            max_y = max_y.max(y.saturating_add(h));
+            let w = b.size.width as u32;
+            let h = b.size.height as u32;
+            if d.is_main() {
+                main_bounds = Some((x, y, w, h));
+            }
+            if let Some(m) = mouse {
+                let inside = m.x >= b.origin.x
+                    && m.x < b.origin.x + b.size.width
+                    && m.y >= b.origin.y
+                    && m.y < b.origin.y + b.size.height;
+                if inside {
+                    chosen = Some((x, y, w, h));
+                }
+            }
         }
-        if min_x == i32::MAX {
-            return Err("未找到可用的显示器".to_string());
-        }
-        (min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32)
+        chosen
+            .or(main_bounds)
+            .ok_or_else(|| "未找到可用的显示器".to_string())?
     };
 
     let tmp = std::env::temp_dir().join(format!("pickbar_shot_{}.png", uuid::Uuid::new_v4()));
     // screencapture -R takes LOGICAL point coordinates (x,y,w,h) relative to the
-    // global desktop origin, and spans all monitors in that rectangle. Output is
-    // 1:1 logical pixels with no Retina 2x inflation.
+    // global desktop origin. We pass the bounds of the single display under the
+    // cursor, so the capture and the overlay both live on one display/scale.
+    // Negative coordinates are supported (monitors placed left of the main one).
     let rect = format!("{},{},{},{}", origin_x, origin_y, width, height);
     let status = std::process::Command::new("/usr/sbin/screencapture")
         .args(["-x", "-R", &rect, tmp.to_str().unwrap_or("")])

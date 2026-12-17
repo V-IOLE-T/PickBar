@@ -448,13 +448,30 @@ pub fn position_capture_window(
             let _ = win.set_focus();
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            // The captured PNG is in logical points (screencapture -R with logical
-            // coords), and the frontend maps selection rects 1:1 against it. On macOS
-            // Tauri divides PhysicalSize by the display scale factor, which would
-            // shrink the overlay to half size on Retina and misalign it with the
-            // captured image. Use logical points so the overlay matches the capture.
+            // The captured PNG is in logical points (screencapture -R). Tauri/tao
+            // positions macOS windows via setFrameTopLeftPoint(NSPoint(x, main_h - y)),
+            // so a raw Quartz origin_y only lines up on the main display. On a
+            // secondary monitor (e.g. origin_y=-44, h=1080) it would drift. Convert
+            // the Quartz bottom-left origin into the value tao expects by solving
+            // frame.origin.y = main_h - pass_y - height == origin_y.
+            // Use logical points so the overlay matches the capture 1:1 (PhysicalSize
+            // would be divided by the Retina scale factor and shrink by half).
+            let main_h = core_graphics::display::CGDisplay::main()
+                .bounds()
+                .size
+                .height as i32;
+            let pass_y = main_h - origin_y - height as i32;
+            let _ = win.set_position(LogicalPosition::new(origin_x, pass_y));
+            let _ = win.set_size(LogicalSize::new(width, height));
+            let _ = win.set_always_on_top(true);
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
             let _ = win.set_position(LogicalPosition::new(origin_x, origin_y));
             let _ = win.set_size(LogicalSize::new(width, height));
             let _ = win.set_always_on_top(true);
