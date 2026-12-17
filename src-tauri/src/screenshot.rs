@@ -362,8 +362,12 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
 
     // macOS draws the system menu bar on top of every window. Capturing it and
     // then drawing the capture as a fullscreen overlay makes the menu bar appear
-    // twice ("two rows" in the status bar area). Exclude the menu-bar strip from
-    // the main-display capture so the overlay starts just below the real menu bar.
+    // twice ("two rows" in the status bar area). Shrink the main-display capture
+    // from its TOP by the menu-bar height so the overlay window starts below the
+    // real menu bar. Keep `origin_y` in CoreGraphics (bottom-left) coordinates:
+    // `screencapture -R`, `position_capture_window` and the frontend anchor all
+    // share that coordinate system, so shifting the origin here misaligns the
+    // preview and can leave a blank overlay.
     let (is_main, is_top_display) = {
         let main_bounds = core_graphics::display::CGDisplay::main().bounds();
         (
@@ -372,7 +376,6 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
         )
     };
     if is_main && is_top_display && height > MACOS_MENUBAR_HEIGHT as u32 {
-        origin_y += MACOS_MENUBAR_HEIGHT;
         height -= MACOS_MENUBAR_HEIGHT as u32;
     }
 
