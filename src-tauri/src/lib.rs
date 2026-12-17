@@ -1208,10 +1208,12 @@ pub fn run() {
                         .unwrap()
                         .is_some()
                     {
+                        crate::selection::debug_log("signal dropped: capture overlay active");
                         return;
                     }
                     match signal {
                         SelectionSignal::Selected(payload) => {
+                            crate::selection::debug_log("show toolbar for selection");
                             present_toolbar_for_selection(&app_for_sel, payload);
                         }
                         SelectionSignal::OutsideClick => {

@@ -109,6 +109,15 @@ pub fn paste_replacement(text: &str) -> Result<(), String> {
     }
 }
 
+/// Sanitized lifecycle log shared by the macOS listener and the app callback.
+pub fn debug_log(msg: &str) {
+    #[cfg(target_os = "macos")]
+    macos::debug_log(msg);
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = msg;
+}
+
 pub fn has_accessibility_permission() -> bool {
     #[cfg(target_os = "macos")]
     {

@@ -1,5 +1,6 @@
 use crate::selection::{normalize_selected_text, SelectionControl, SelectionPayload, SelectionSignal};
 use std::ffi::{c_char, c_void, CStr};
+use std::io::Write;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -141,6 +142,26 @@ pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// Append a sanitized lifecycle event to a local debug log. Never records the
+/// selected text itself, only which stage of the selection pipeline was reached.
+pub(crate) fn debug_log(msg: &str) {
+    let Ok(home) = std::env::var("HOME") else { return };
+    let path = std::path::Path::new(&home)
+        .join("Library/Application Support/com.pickbar.desktop/selection-debug.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 200_000 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {}", ts, msg);
+    }
+}
+
 fn make_cf_string(cstr_with_nul: &[u8]) -> CFStringRef {
     unsafe {
         CFStringCreateWithCString(
@@ -270,6 +291,13 @@ extern "C" fn event_tap_callback(
                 ctx.last_up_pos = Some((loc.x, loc.y));
                 ctx.last_up_time = Some(now);
                 if is_drag || is_dbl {
+                    debug_log(&format!(
+                        "mouse candidate drag={} dbl={} at=({}, {})",
+                        is_drag,
+                        is_dbl,
+                        loc.x.round() as i32,
+                        loc.y.round() as i32
+                    ));
                     let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
                         x: loc.x.round() as i32,
                         y: loc.y.round() as i32,
@@ -293,6 +321,11 @@ pub fn start_listener(
     on_signal: Arc<dyn Fn(SelectionSignal) + Send + Sync + 'static>,
 ) {
     let (tx, rx) = mpsc::channel::<MacHookAction>();
+    debug_log(&format!(
+        "start_listener trusted={} enabled={}",
+        is_accessibility_trusted(),
+        control.enabled.load(Ordering::SeqCst)
+    ));
 
     // Thread 1: CGEventTap loop (cleanly stopped via stop_listener -> CFRunLoopStop)
     thread::Builder::new()
@@ -320,9 +353,11 @@ pub fn start_listener(
                 ctx as *mut c_void,
             );
             if tap.is_null() {
+                debug_log("CGEventTapCreate FAILED (null) - check Accessibility/Input Monitoring");
                 drop(Box::from_raw(ctx));
                 return;
             }
+            debug_log("CGEventTapCreate OK");
             let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
             if !source.is_null() {
                 let rl = CFRunLoopGetCurrent();
@@ -349,15 +384,24 @@ pub fn start_listener(
                     }
                     MacHookAction::SelectionCandidate { x, y } => {
                         if !control.enabled.load(Ordering::SeqCst) {
+                            debug_log("candidate skipped: selection disabled");
                             continue;
                         }
                         thread::sleep(Duration::from_millis(55));
                         let app_name = read_focused_app_name().unwrap_or_default();
                         if is_app_excluded(&app_name, &control.excluded_apps.lock().unwrap()) {
+                            debug_log(&format!("candidate skipped: excluded app `{}`", app_name));
                             continue;
                         }
-                        if let Some((text, editable)) = read_selected_text_macos() {
+                        let selected = read_selected_text_macos();
+                        debug_log(&format!(
+                            "read_selected_text {} app=`{}`",
+                            if selected.is_some() { "OK" } else { "EMPTY" },
+                            app_name
+                        ));
+                        if let Some((text, editable)) = selected {
                             if let Some(clean) = normalize_selected_text(&text) {
+                                debug_log("emit Selected signal");
                                 on_signal(SelectionSignal::Selected(SelectionPayload {
                                     text: clean,
                                     x,
