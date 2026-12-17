@@ -305,11 +305,6 @@ fn strip_png_dpi(png_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Logical-point height of the macOS system menu bar. Excluded from the capture
-/// on the main display so the fullscreen overlay does not duplicate it.
-#[cfg(target_os = "macos")]
-const MACOS_MENUBAR_HEIGHT: i32 = 24;
-
 fn capture_macos() -> Result<ScreenCaptureSession, String> {
     // Capture the display that currently contains the mouse cursor, instead of a
     // single window spanning the whole virtual desktop. A window that crosses two
@@ -317,7 +312,7 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
     // external monitor) renders and receives mouse events incorrectly on macOS.
     // Capturing one display at a time keeps the overlay on a single display with a
     // uniform scale factor — so the secondary monitor works and there is no zoom.
-    let (origin_x, mut origin_y, width, mut height, is_main_flag) = {
+    let (origin_x, origin_y, width, height) = {
         use core_graphics::display::CGDisplay;
         use core_graphics::event::CGEvent;
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -333,8 +328,8 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
             .map_err(|e| format!("获取显示器列表失败: {:?}", e))?;
 
         // Find the display containing the mouse; fall back to the main display.
-        let mut chosen: Option<(i32, i32, u32, u32, bool)> = None;
-        let mut main_bounds: Option<(i32, i32, u32, u32, bool)> = None;
+        let mut chosen: Option<(i32, i32, u32, u32)> = None;
+        let mut main_bounds: Option<(i32, i32, u32, u32)> = None;
         for id in &displays {
             let d = CGDisplay::new(*id);
             let b = d.bounds();
@@ -343,7 +338,7 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
             let w = b.size.width as u32;
             let h = b.size.height as u32;
             if d.is_main() {
-                main_bounds = Some((x, y, w, h, true));
+                main_bounds = Some((x, y, w, h));
             }
             if let Some(m) = mouse {
                 let inside = m.x >= b.origin.x
@@ -351,7 +346,7 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
                     && m.y >= b.origin.y
                     && m.y < b.origin.y + b.size.height;
                 if inside {
-                    chosen = Some((x, y, w, h, d.is_main()));
+                    chosen = Some((x, y, w, h));
                 }
             }
         }
@@ -359,25 +354,6 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
             .or(main_bounds)
             .ok_or_else(|| "未找到可用的显示器".to_string())?
     };
-
-    // macOS draws the system menu bar on top of every window. Capturing it and
-    // then drawing the capture as a fullscreen overlay makes the menu bar appear
-    // twice ("two rows" in the status bar area). Shrink the main-display capture
-    // from its TOP by the menu-bar height so the overlay window starts below the
-    // real menu bar. Keep `origin_y` in CoreGraphics (bottom-left) coordinates:
-    // `screencapture -R`, `position_capture_window` and the frontend anchor all
-    // share that coordinate system, so shifting the origin here misaligns the
-    // preview and can leave a blank overlay.
-    let (is_main, is_top_display) = {
-        let main_bounds = core_graphics::display::CGDisplay::main().bounds();
-        (
-            is_main_flag,
-            origin_y == main_bounds.origin.y as i32,
-        )
-    };
-    if is_main && is_top_display && height > MACOS_MENUBAR_HEIGHT as u32 {
-        height -= MACOS_MENUBAR_HEIGHT as u32;
-    }
 
     let tmp = std::env::temp_dir().join(format!("pickbar_shot_{}.png", uuid::Uuid::new_v4()));
     // screencapture -R takes LOGICAL point coordinates (x,y,w,h) relative to the
