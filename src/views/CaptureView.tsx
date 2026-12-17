@@ -165,11 +165,6 @@ export function CaptureView() {
         />
       )}
 
-      {/* On macOS the screenshot contains the system menu bar, while the real
-          menu bar is drawn on top of the overlay. Cover the captured strip so
-          it doesn't appear as a duplicate "second row" of status icons. */}
-      <div className="capture-menubar-mask" />
-
       {!hasSelection && <div className="capture-dim-full" />}
 
       {!hasSelection && (

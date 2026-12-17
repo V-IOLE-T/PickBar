@@ -377,6 +377,25 @@ async fn synthesize_speech(state: State<'_, AppState>, text: String) -> Result<S
     synthesize_doubao_tts(&session, &state.doubao.tts_cache, &text, &voice_pref).await
 }
 
+/// macOS shows the menu bar of the *frontmost* application. A borderless
+/// fullscreen capture window would activate PickBar, replacing the current
+/// app's menu bar with PickBar's own while the captured screenshot still
+/// contains the previous menu bar — which reads as a duplicated "second row".
+/// While the overlay is up we switch to the accessory activation policy: an
+/// accessory app never owns the menu bar, so the desktop keeps its original
+/// appearance (e.g. the WorkBuddy menu bar) and no masking strip is needed.
+#[cfg(target_os = "macos")]
+fn set_capture_activation_policy(app: &AppHandle, accessory: bool) {
+    let _ = app.set_activation_policy(if accessory {
+        tauri::ActivationPolicy::Accessory
+    } else {
+        tauri::ActivationPolicy::Regular
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_capture_activation_policy(_app: &AppHandle, _accessory: bool) {}
+
 #[tauri::command]
 async fn start_screen_capture(
     app: AppHandle,
@@ -417,6 +436,7 @@ fn show_capture_window(app: AppHandle, state: State<'_, AppState>) {
 #[tauri::command]
 fn cancel_screen_capture(app: AppHandle, state: State<'_, AppState>) {
     *state.active_capture.lock().unwrap() = None;
+    set_capture_activation_policy(&app, false);
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_handle.get_webview_window("capture") {
@@ -447,6 +467,7 @@ fn submit_screen_capture(
     let cropped = crop_session_region(&sess, x, y, width, height)?;
 
     // Destroy temporary capture overlay immediately -> 0 idle RAM
+    set_capture_activation_policy(&app, false);
     let app_destroy = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_destroy.get_webview_window("capture") {
@@ -792,13 +813,19 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     windows::hide_toolbar(app);
     windows::hide_result(app);
 
+    // Keep the previously focused application as the frontmost one so the
+    // system menu bar does not switch to PickBar while the overlay is shown.
+    // The policy change is dispatched to the main event loop, so allow it to
+    // settle before taking the screenshot.
+    set_capture_activation_policy(app, true);
+
     if let Some(existing) = app.get_webview_window("capture") {
         let _ = existing.destroy();
         std::thread::sleep(Duration::from_millis(45));
     }
 
     // Brief pause so floating toolbar/result windows disappear from the desktop screenshot
-    std::thread::sleep(Duration::from_millis(55));
+    std::thread::sleep(Duration::from_millis(140));
 
     let t0 = std::time::Instant::now();
     let sess = capture_virtual_screen()?;
@@ -954,6 +981,7 @@ fn register_escape_cancel(app: &AppHandle) {
             .map(|g| g.is_some())
             .unwrap_or(false);
         if has_capture {
+            set_capture_activation_policy(app, false);
             let app_handle = app.clone();
             let _ = app.run_on_main_thread(move || {
                 *app_handle.state::<AppState>().active_capture.lock().unwrap() = None;

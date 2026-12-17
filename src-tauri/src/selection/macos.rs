@@ -48,6 +48,8 @@ const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
@@ -131,6 +133,7 @@ enum MacHookAction {
 
 struct TapContext {
     tx: mpsc::Sender<MacHookAction>,
+    tap: CFMachPortRef,
     down_pos: Option<(f64, f64)>,
     down_time: Option<Instant>,
     down_in_self: bool,
@@ -255,6 +258,20 @@ extern "C" fn event_tap_callback(
         return event;
     }
     let ctx = unsafe { &mut *(user_info as *mut TapContext) };
+
+    // macOS silently disables a HID event tap when its callback takes too long
+    // (or on user-input events). Without re-enabling it the selection listener
+    // dies permanently after the first slowdown while still reporting "OK".
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        debug_log("event tap disabled -> re-enable");
+        if !ctx.tap.is_null() {
+            unsafe { CGEventTapEnable(ctx.tap, true) };
+        }
+        return event;
+    }
+
     let loc = unsafe { CGEventGetLocation(event) };
 
     match event_type {
@@ -273,36 +290,36 @@ extern "C" fn event_tap_callback(
             let down_time = ctx.down_time.take();
             ctx.down_in_self = false;
 
-            if !was_in_self && !is_point_in_own_process(loc.x, loc.y) {
-                let now = Instant::now();
-                let held_ms = down_time
-                    .map(|t| now.duration_since(t).as_millis() as u64)
-                    .unwrap_or(0);
-                let is_drag = down
-                    .map(|(dx, dy)| (loc.x - dx).hypot(loc.y - dy) >= 12.0 && held_ms >= 65)
-                    .unwrap_or(false);
-                let is_dbl = match (ctx.last_up_pos, ctx.last_up_time) {
-                    (Some((px, py)), Some(pt)) => {
-                        now.duration_since(pt).as_millis() <= 420
-                            && (loc.x - px).hypot(loc.y - py) <= 6.0
-                    }
-                    _ => false,
-                };
-                ctx.last_up_pos = Some((loc.x, loc.y));
-                ctx.last_up_time = Some(now);
-                if is_drag || is_dbl {
-                    debug_log(&format!(
-                        "mouse candidate drag={} dbl={} at=({}, {})",
-                        is_drag,
-                        is_dbl,
-                        loc.x.round() as i32,
-                        loc.y.round() as i32
-                    ));
-                    let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
-                        x: loc.x.round() as i32,
-                        y: loc.y.round() as i32,
-                    });
+            let now = Instant::now();
+            let held_ms = down_time
+                .map(|t| now.duration_since(t).as_millis() as u64)
+                .unwrap_or(0);
+            let is_drag = down
+                .map(|(dx, dy)| (loc.x - dx).hypot(loc.y - dy) >= 12.0 && held_ms >= 65)
+                .unwrap_or(false);
+            let is_dbl = match (ctx.last_up_pos, ctx.last_up_time) {
+                (Some((px, py)), Some(pt)) => {
+                    now.duration_since(pt).as_millis() <= 420
+                        && (loc.x - px).hypot(loc.y - py) <= 6.0
                 }
+                _ => false,
+            };
+            ctx.last_up_pos = Some((loc.x, loc.y));
+            ctx.last_up_time = Some(now);
+            debug_log(&format!(
+                "mouse up was_in_self={} drag={} dbl={} at=({}, {})",
+                was_in_self,
+                is_drag,
+                is_dbl,
+                loc.x.round() as i32,
+                loc.y.round() as i32
+            ));
+            if !was_in_self && (is_drag || is_dbl) {
+                debug_log("mouse candidate -> worker");
+                let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
+                    x: loc.x.round() as i32,
+                    y: loc.y.round() as i32,
+                });
             }
         }
         K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_SCROLL_WHEEL => {
@@ -333,6 +350,7 @@ pub fn start_listener(
         .spawn(move || unsafe {
             let ctx = Box::into_raw(Box::new(TapContext {
                 tx,
+                tap: ptr::null(),
                 down_pos: None,
                 down_time: None,
                 down_in_self: false,
@@ -357,6 +375,7 @@ pub fn start_listener(
                 drop(Box::from_raw(ctx));
                 return;
             }
+            (*ctx).tap = tap;
             debug_log("CGEventTapCreate OK");
             let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
             if !source.is_null() {
