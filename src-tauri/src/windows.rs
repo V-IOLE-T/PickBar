@@ -1,6 +1,6 @@
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Theme, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 /// Detect the real OS light/dark theme directly from OS settings (avoids WebView2 transparent window reporting light).
@@ -414,6 +414,8 @@ pub fn position_capture_window(
     origin_y: i32,
     width: u32,
     height: u32,
+    scale: f32,
+    _menu_inset: i32,
 ) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -448,10 +450,38 @@ pub fn position_capture_window(
             let _ = win.set_focus();
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = win.set_position(PhysicalPosition::new(origin_x, origin_y));
-            let _ = win.set_size(PhysicalSize::new(width, height));
+            // `width`/`height` are PHYSICAL pixels (decoded PNG), while macOS window
+            // coordinates and CoreGraphics display bounds are LOGICAL points. Convert
+            // the physical size back to logical points by dividing by the display's
+            // scale (2x Retina main screen, 1x external monitor). Passing physical
+            // pixels as logical points enlarged the overlay 2x on the Retina screen.
+            let scale = if scale > 0.0 { scale } else { 1.0 };
+            let logical_w = ((width as f32 / scale).round() as u32).max(1);
+            let logical_h = ((height as f32 / scale).round() as u32).max(1);
+            // tao converts a LogicalPosition y through
+            // setFrameTopLeftPoint(x, main_h - y), so the value it receives is a
+            // TOP-DOWN screen coordinate. CGDisplay bounds origins are in the same
+            // global display coordinate space (main display top-left = 0,0), so
+            // origin_y can be passed directly. The earlier main_h-based formula
+            // treated origin_y as a Quartz bottom-left value; that only happens to
+            // work on the main display (origin_y == 0) and shifted the overlay
+            // ~36pt on secondary displays, painting a second menu-bar row.
+            // `menu_inset` is the number of logical points stripped from the top
+            // of the capture, so the visible image starts that far below origin_y.
+            let pass_y = origin_y + _menu_inset;
+            let _ = win.set_position(LogicalPosition::new(origin_x, pass_y));
+            let _ = win.set_size(LogicalSize::new(logical_w, logical_h));
+            let _ = win.set_always_on_top(true);
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let _ = win.set_position(LogicalPosition::new(origin_x, origin_y));
+            let _ = win.set_size(LogicalSize::new(width, height));
             let _ = win.set_always_on_top(true);
             let _ = win.show();
             let _ = win.set_focus();
