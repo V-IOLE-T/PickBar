@@ -1,7 +1,63 @@
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
-    Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Theme, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
 };
+#[cfg(not(target_os = "macos"))]
+use tauri::{PhysicalPosition, PhysicalSize};
+
+/// Global display bounds expressed in LOGICAL POINTS, in the same coordinate
+/// space as `CGEventGetLocation` (main display top-left = origin, Y grows down,
+/// negative coords allowed for displays placed left/above the main one).
+///
+/// This is deliberately NOT `available_monitors()`: on macOS that API reports
+/// PHYSICAL pixels (2x on Retina). Mixing those physical bounds with logical
+/// cursor points is what pushed floating windows far away from the selection
+/// on mixed-DPI setups (2x Retina built-in + 1x external monitor).
+#[cfg(target_os = "macos")]
+fn macos_display_bounds() -> Vec<(i32, i32, i32, i32)> {
+    use core_graphics::display::CGDisplay;
+
+    let mut out = Vec::new();
+    for id in CGDisplay::active_displays().unwrap_or_default() {
+        let b = CGDisplay::new(id).bounds();
+        out.push((
+            b.origin.x as i32,
+            b.origin.y as i32,
+            b.size.width as i32,
+            b.size.height as i32,
+        ));
+    }
+    out
+}
+
+/// Pick the display rectangle containing `(x, y)` (logical points). Falls back
+/// to the main display, then to a conservative 1920x1080 at the origin.
+#[cfg(target_os = "macos")]
+fn macos_monitor_for_point(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    use core_graphics::display::CGDisplay;
+
+    let displays = macos_display_bounds();
+    for &(mx, my, mw, mh) in &displays {
+        if x >= mx && x < mx + mw && y >= my && y < my + mh {
+            return (mx, my, mw, mh);
+        }
+    }
+    if let Ok(ids) = CGDisplay::active_displays() {
+        for id in ids {
+            let d = CGDisplay::new(id);
+            if d.is_main() {
+                let b = d.bounds();
+                return (
+                    b.origin.x as i32,
+                    b.origin.y as i32,
+                    b.size.width as i32,
+                    b.size.height as i32,
+                );
+            }
+        }
+    }
+    (0, 0, 1920, 1080)
+}
 
 /// Detect the real OS light/dark theme directly from OS settings (avoids WebView2 transparent window reporting light).
 pub fn detect_system_theme() -> &'static str {
@@ -79,8 +135,19 @@ pub fn apply_theme_to_all_windows(app: &AppHandle, pref: &str) -> &'static str {
     resolved
 }
 
-/// Clamp and position a floating window near cursor `(cursor_x, cursor_y)` in physical screen pixels,
-/// keeping it cleanly inside the monitor's bounds across multi-display and high-DPI setups.
+/// Clamp and position a floating window near cursor `(cursor_x, cursor_y)`,
+/// keeping it cleanly inside the monitor's bounds across multi-display and
+/// high-DPI setups.
+///
+/// Coordinate contract:
+/// - Windows: `cursor_x/y` are PHYSICAL pixels (`GetCursorPos`/UIA), and Tauri's
+///   `available_monitors()` bounds are physical pixels too — everything stays
+///   in physical space.
+/// - macOS: `cursor_x/y` are LOGICAL points from `CGEventGetLocation`, so the
+///   display bounds must also be logical points (`macos_monitor_for_point`)
+///   and the window is positioned with `LogicalPosition`/`LogicalSize`. Mixing
+///   physical bounds/pixels with logical cursor points was the cause of the
+///   toolbar landing far from the selection on Retina + 1x multi-display setups.
 pub fn position_near_cursor(
     app: &AppHandle,
     label: &'static str,
@@ -97,64 +164,112 @@ pub fn position_near_cursor(
             return;
         };
 
-        let mut scale = win.scale_factor().unwrap_or(1.0);
-        let mut mon_x = 0i32;
-        let mut mon_y = 0i32;
-        let mut mon_w = 1920i32;
-        let mut mon_h = 1080i32;
+        #[cfg(target_os = "macos")]
+        {
+            // Everything below is in LOGICAL POINTS — the same space as the
+            // CGEvent cursor anchor. Never multiply by scale here.
+            let (mon_x, mon_y, mon_w, mon_h) = macos_monitor_for_point(cursor_x, cursor_y);
+            let w = logical_w.max(1.0);
+            let h = logical_h.max(1.0);
+            let margin = 12.0f64;
+            let menu_pad = 26.0f64; // top menu bar / safe inset, in points
+            let gap = 14.0f64;
 
-        if let Ok(monitors) = app_handle.available_monitors() {
-            for m in monitors {
-                let pos = m.position();
-                let size = m.size();
-                let in_x = cursor_x >= pos.x && cursor_x < pos.x + size.width as i32;
-                let in_y = cursor_y >= pos.y && cursor_y < pos.y + size.height as i32;
-                if in_x && in_y {
-                    scale = m.scale_factor();
-                    mon_x = pos.x;
-                    mon_y = pos.y;
-                    mon_w = size.width as i32;
-                    mon_h = size.height as i32;
-                    break;
-                }
+            let mut x = cursor_x as f64 - w / 2.0;
+            let mut y = if prefer_above {
+                cursor_y as f64 - h - gap
+            } else {
+                cursor_y as f64 + gap
+            };
+
+            if prefer_above && y < mon_y as f64 + margin + menu_pad {
+                y = cursor_y as f64 + gap;
+            } else if !prefer_above && y + h > (mon_y + mon_h) as f64 - menu_pad {
+                y = cursor_y as f64 - h - gap;
+            }
+
+            let min_x = mon_x as f64 + margin;
+            let max_x = (mon_x + mon_w) as f64 - w - margin;
+            let max_x = max_x.max(min_x);
+            let min_y = mon_y as f64 + margin + menu_pad;
+            let max_y = (mon_y + mon_h) as f64 - h - menu_pad;
+            let max_y = max_y.max(min_y);
+
+            x = x.clamp(min_x, max_x);
+            y = y.clamp(min_y, max_y);
+
+            let _ = win.set_size(LogicalSize::new(w, h));
+            let _ = win.set_position(LogicalPosition::new(x, y));
+
+            if steal_focus {
+                let _ = win.show();
+                let _ = win.set_focus();
+            } else {
+                show_without_stealing_focus(&win, 0, 0, 0, 0);
             }
         }
 
-        let phys_w = (logical_w * scale).round() as i32;
-        let phys_h = (logical_h * scale).round() as i32;
-        let margin = (12.0 * scale).round() as i32;
-        let taskbar_pad = (52.0 * scale).round() as i32;
-        let gap = (14.0 * scale).round() as i32;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut scale = win.scale_factor().unwrap_or(1.0);
+            let mut mon_x = 0i32;
+            let mut mon_y = 0i32;
+            let mut mon_w = 1920i32;
+            let mut mon_h = 1080i32;
 
-        let mut x = cursor_x - phys_w / 2;
-        let mut y = if prefer_above {
-            cursor_y - phys_h - gap
-        } else {
-            cursor_y + gap
-        };
+            if let Ok(monitors) = app_handle.available_monitors() {
+                for m in monitors {
+                    let pos = m.position();
+                    let size = m.size();
+                    let in_x = cursor_x >= pos.x && cursor_x < pos.x + size.width as i32;
+                    let in_y = cursor_y >= pos.y && cursor_y < pos.y + size.height as i32;
+                    if in_x && in_y {
+                        scale = m.scale_factor();
+                        mon_x = pos.x;
+                        mon_y = pos.y;
+                        mon_w = size.width as i32;
+                        mon_h = size.height as i32;
+                        break;
+                    }
+                }
+            }
 
-        if prefer_above && y < mon_y + margin {
-            y = cursor_y + gap;
-        } else if !prefer_above && y + phys_h > mon_y + mon_h - taskbar_pad {
-            y = cursor_y - phys_h - gap;
-        }
+            let phys_w = (logical_w * scale).round() as i32;
+            let phys_h = (logical_h * scale).round() as i32;
+            let margin = (12.0 * scale).round() as i32;
+            let taskbar_pad = (52.0 * scale).round() as i32;
+            let gap = (14.0 * scale).round() as i32;
 
-        let min_x = mon_x + margin;
-        let max_x = (mon_x + mon_w - phys_w - margin).max(min_x);
-        let min_y = mon_y + margin;
-        let max_y = (mon_y + mon_h - phys_h - taskbar_pad).max(min_y);
+            let mut x = cursor_x - phys_w / 2;
+            let mut y = if prefer_above {
+                cursor_y - phys_h - gap
+            } else {
+                cursor_y + gap
+            };
 
-        x = x.clamp(min_x, max_x);
-        y = y.clamp(min_y, max_y);
+            if prefer_above && y < mon_y + margin {
+                y = cursor_y + gap;
+            } else if !prefer_above && y + phys_h > mon_y + mon_h - taskbar_pad {
+                y = cursor_y - phys_h - gap;
+            }
 
-        let _ = win.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
-        let _ = win.set_position(PhysicalPosition::new(x, y));
+            let min_x = mon_x + margin;
+            let max_x = (mon_x + mon_w - phys_w - margin).max(min_x);
+            let min_y = mon_y + margin;
+            let max_y = (mon_y + mon_h - phys_h - taskbar_pad).max(min_y);
 
-        if steal_focus {
-            let _ = win.show();
-            let _ = win.set_focus();
-        } else {
-            show_without_stealing_focus(&win, x, y, phys_w, phys_h);
+            x = x.clamp(min_x, max_x);
+            y = y.clamp(min_y, max_y);
+
+            let _ = win.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
+            let _ = win.set_position(PhysicalPosition::new(x, y));
+
+            if steal_focus {
+                let _ = win.show();
+                let _ = win.set_focus();
+            } else {
+                show_without_stealing_focus(&win, x, y, phys_w, phys_h);
+            }
         }
     });
 }
@@ -342,6 +457,12 @@ pub fn open_settings_window(app: &AppHandle, theme_pref: &str) {
 }
 
 /// Position a floating window (such as standalone Quick Input) neatly near the center of the active monitor.
+///
+/// Same coordinate contract as `position_near_cursor`: physical pixels on
+/// Windows, logical points on macOS. On macOS the monitor under the cursor is
+/// resolved via CoreGraphics (logical bounds) instead of `primary_monitor()`
+/// (physical bounds), so the window is centered on the correct display with a
+/// consistent unit.
 pub fn position_center_active_monitor(
     app: &AppHandle,
     label: &'static str,
@@ -354,55 +475,98 @@ pub fn position_center_active_monitor(
             return;
         };
 
-        let mut scale = win.scale_factor().unwrap_or(1.0);
-        let mut mon_x = 0i32;
-        let mut mon_y = 0i32;
-        let mut mon_w = 1920i32;
-        let mut mon_h = 1080i32;
+        #[cfg(target_os = "macos")]
+        {
+            use core_graphics::display::CGDisplay;
+            use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
-        if let Ok(Some(m)) = app_handle.primary_monitor() {
-            scale = m.scale_factor();
-            mon_x = m.position().x;
-            mon_y = m.position().y;
-            mon_w = m.size().width as i32;
-            mon_h = m.size().height as i32;
+            let mouse = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+                .ok()
+                .and_then(|src| core_graphics::event::CGEvent::new(src).ok())
+                .map(|e| e.location());
+            let (mx, my, mw, mh) = mouse
+                .map(|m| macos_monitor_for_point(m.x as i32, m.y as i32))
+                .unwrap_or_else(|| {
+                    if let Ok(ids) = CGDisplay::active_displays() {
+                        for id in ids {
+                            let d = CGDisplay::new(id);
+                            if d.is_main() {
+                                let b = d.bounds();
+                                return (
+                                    b.origin.x as i32,
+                                    b.origin.y as i32,
+                                    b.size.width as i32,
+                                    b.size.height as i32,
+                                );
+                            }
+                        }
+                    }
+                    (0, 0, 1920, 1080)
+                });
+
+            let w = logical_w.max(1.0);
+            let h = logical_h.max(1.0);
+            let x = mx as f64 + (mw as f64 - w) / 2.0;
+            let y = my as f64 + (mh as f64 - h) * 0.36;
+
+            let _ = win.set_size(LogicalSize::new(w, h));
+            let _ = win.set_position(LogicalPosition::new(x, y));
+            let _ = win.show();
+            let _ = win.set_focus();
         }
 
-        // Prefer the monitor under the current mouse cursor on Windows
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
-            let mut pt = windows::Win32::Foundation::POINT::default();
-            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
-                if let Ok(monitors) = app_handle.available_monitors() {
-                    for m in monitors {
-                        let pos = m.position();
-                        let size = m.size();
-                        if pt.x >= pos.x
-                            && pt.x < pos.x + size.width as i32
-                            && pt.y >= pos.y
-                            && pt.y < pos.y + size.height as i32
-                        {
-                            scale = m.scale_factor();
-                            mon_x = pos.x;
-                            mon_y = pos.y;
-                            mon_w = size.width as i32;
-                            mon_h = size.height as i32;
-                            break;
+            let mut scale = win.scale_factor().unwrap_or(1.0);
+            let mut mon_x = 0i32;
+            let mut mon_y = 0i32;
+            let mut mon_w = 1920i32;
+            let mut mon_h = 1080i32;
+
+            if let Ok(Some(m)) = app_handle.primary_monitor() {
+                scale = m.scale_factor();
+                mon_x = m.position().x;
+                mon_y = m.position().y;
+                mon_w = m.size().width as i32;
+                mon_h = m.size().height as i32;
+            }
+
+            // Prefer the monitor under the current mouse cursor on Windows
+            #[cfg(target_os = "windows")]
+            {
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+                    if let Ok(monitors) = app_handle.available_monitors() {
+                        for m in monitors {
+                            let pos = m.position();
+                            let size = m.size();
+                            if pt.x >= pos.x
+                                && pt.x < pos.x + size.width as i32
+                                && pt.y >= pos.y
+                                && pt.y < pos.y + size.height as i32
+                            {
+                                scale = m.scale_factor();
+                                mon_x = pos.x;
+                                mon_y = pos.y;
+                                mon_w = size.width as i32;
+                                mon_h = size.height as i32;
+                                break;
+                            }
                         }
                     }
                 }
             }
+
+            let phys_w = (logical_w * scale).round() as i32;
+            let phys_h = (logical_h * scale).round() as i32;
+            let x = mon_x + (mon_w - phys_w) / 2;
+            let y = mon_y + ((mon_h - phys_h) as f64 * 0.36).round() as i32;
+
+            let _ = win.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
+            let _ = win.set_position(PhysicalPosition::new(x, y));
+            let _ = win.show();
+            let _ = win.set_focus();
         }
-
-        let phys_w = (logical_w * scale).round() as i32;
-        let phys_h = (logical_h * scale).round() as i32;
-        let x = mon_x + (mon_w - phys_w) / 2;
-        let y = mon_y + ((mon_h - phys_h) as f64 * 0.36).round() as i32;
-
-        let _ = win.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
-        let _ = win.set_position(PhysicalPosition::new(x, y));
-        let _ = win.show();
-        let _ = win.set_focus();
     });
 }
 

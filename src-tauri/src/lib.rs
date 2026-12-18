@@ -883,8 +883,12 @@ fn present_toolbar_for_selection(app: &AppHandle, payload: SelectionPayload) {
     windows::apply_theme_to_all_windows(app, &cfg.theme);
 
     let visible_count = cfg.enabled_actions.len().max(1);
-    let width = (visible_count as f64 * 66.0 + 44.0).clamp(180.0, 520.0);
-    let height = 46.0;
+    // Measured on macOS: 6 buttons render a pill ~424pt wide and ~40pt tall.
+    // With the shell's 8px padding that's a 440x56 window. Size per button so
+    // other action counts stay correct, with headroom so neither the rounded
+    // edges nor the first/last button get clipped by overflow:hidden.
+    let width = (visible_count as f64 * 66.0 + 44.0).clamp(180.0, 560.0);
+    let height = 56.0;
 
     let _ = app.emit("toolbar:selection", &payload);
     windows::position_near_cursor(app, "toolbar", payload.x, payload.y, width, height, true, false);
