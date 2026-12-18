@@ -198,8 +198,17 @@ pub fn position_near_cursor(
             x = x.clamp(min_x, max_x);
             y = y.clamp(min_y, max_y);
 
-            let _ = win.set_size(LogicalSize::new(w, h));
+            // Move to the target display BEFORE resizing. The hidden window is
+            // created on the main (Retina 2x) display; resizing it while it
+            // still lives there bakes a 2x physical size into the WKWebView,
+            // which then renders at double size and gets clipped to the
+            // top-left quarter once the window is moved to a 1x display (and
+            // the result window can be oversized on Retina too). Positioning
+            // first lets Tauri update the window's scale factor to the target
+            // monitor so the following logical resize produces a viewport
+            // that exactly matches the window frame on every display.
             let _ = win.set_position(LogicalPosition::new(x, y));
+            let _ = win.set_size(LogicalSize::new(w, h));
 
             if steal_focus {
                 let _ = win.show();
