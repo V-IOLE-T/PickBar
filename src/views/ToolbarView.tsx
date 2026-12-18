@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type MouseEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { AlignLeft, Copy, Languages, Lightbulb, Search, Sparkles, Volume2, X } from 'lucide-react'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { AlignLeft, Copy, GripVertical, Languages, Lightbulb, Search, Sparkles, Volume2, X } from 'lucide-react'
 import { speakText, stopSpeaking } from '../lib/speech'
 import { ALL_ACTIONS, AppConfig, SelectionPayload, applyResolvedTheme } from '../types'
 
@@ -71,6 +72,15 @@ export function ToolbarView() {
     return list
   }, [config, selection?.editable])
 
+  // Let the OS move the toolbar window natively (temporary: the next selection
+  // repositions it near the cursor again). Native drag keeps smooth 1:1 tracking
+  // on both macOS and Windows and works without stealing focus from the app.
+  const handleDragStart = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    void getCurrentWindow().startDragging()
+  }
+
   const handleAction = async (actionId: string) => {
     if (!selection?.text) return
     if (actionId === 'speak') {
@@ -98,6 +108,15 @@ export function ToolbarView() {
   return (
     <div className="toolbar-shell">
       <div className="toolbar-pill" role="toolbar" aria-label="轻划工具栏">
+        <div
+          className="toolbar-grip"
+          role="button"
+          aria-label="拖动工具栏"
+          title="按住拖动"
+          onMouseDown={handleDragStart}
+        >
+          <GripVertical size={14} />
+        </div>
         {actions.map((act, idx) => {
           const isFeatured =
             (selection?.editable && act.id === 'polish') ||

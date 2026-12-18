@@ -846,7 +846,9 @@ fn present_toolbar_for_selection(app: &AppHandle, payload: SelectionPayload) {
     windows::apply_theme_to_all_windows(app, &cfg.theme);
 
     let visible_count = cfg.enabled_actions.len().max(1);
-    let width = (visible_count as f64 * 66.0 + 44.0).clamp(180.0, 520.0);
+    // Reserve 20pt on the left for the drag grip (18pt handle + 2pt pill gap)
+    // so the grip never pushes the first/last action button into overflow.
+    let width = (visible_count as f64 * 66.0 + 44.0 + 20.0).clamp(180.0, 540.0);
     let height = 46.0;
 
     let _ = app.emit("toolbar:selection", &payload);
