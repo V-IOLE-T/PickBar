@@ -381,20 +381,18 @@ async fn synthesize_speech(state: State<'_, AppState>, text: String) -> Result<S
 /// fullscreen capture window would activate PickBar, replacing the current
 /// app's menu bar with PickBar's own while the captured screenshot still
 /// contains the previous menu bar — which reads as a duplicated "second row".
-/// While the overlay is up we switch to the accessory activation policy: an
-/// accessory app never owns the menu bar, so the desktop keeps its original
-/// appearance (e.g. the WorkBuddy menu bar) and no masking strip is needed.
+/// As an accessory app PickBar never owns the menu bar, so the desktop keeps
+/// its original appearance (e.g. the WorkBuddy menu bar) and no masking strip
+/// is needed. Set once at startup: toggling the policy on every OCR invocation
+/// makes macOS re-activate another application and visibly reshuffles windows
+/// on secondary displays.
 #[cfg(target_os = "macos")]
-fn set_capture_activation_policy(app: &AppHandle, accessory: bool) {
-    let _ = app.set_activation_policy(if accessory {
-        tauri::ActivationPolicy::Accessory
-    } else {
-        tauri::ActivationPolicy::Regular
-    });
+fn configure_activation_policy(app: &AppHandle) {
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_capture_activation_policy(_app: &AppHandle, _accessory: bool) {}
+fn configure_activation_policy(_app: &AppHandle) {}
 
 #[tauri::command]
 async fn start_screen_capture(
@@ -427,16 +425,15 @@ fn show_capture_window(app: AppHandle, state: State<'_, AppState>) {
         .lock()
         .unwrap()
         .as_ref()
-        .map(|s| (s.origin_x, s.origin_y, s.width, s.height, s.scale));
-    if let Some((ox, oy, w, h, scale)) = bounds {
-        windows::position_capture_window(&app, ox, oy, w, h, scale);
+        .map(|s| (s.origin_x, s.origin_y, s.width, s.height, s.scale, s.menu_inset));
+    if let Some((ox, oy, w, h, scale, mi)) = bounds {
+        windows::position_capture_window(&app, ox, oy, w, h, scale, mi);
     }
 }
 
 #[tauri::command]
 fn cancel_screen_capture(app: AppHandle, state: State<'_, AppState>) {
     *state.active_capture.lock().unwrap() = None;
-    set_capture_activation_policy(&app, false);
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_handle.get_webview_window("capture") {
@@ -467,7 +464,6 @@ fn submit_screen_capture(
     let cropped = crop_session_region(&sess, x, y, width, height)?;
 
     // Destroy temporary capture overlay immediately -> 0 idle RAM
-    set_capture_activation_policy(&app, false);
     let app_destroy = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_destroy.get_webview_window("capture") {
@@ -810,14 +806,9 @@ fn open_quick_input_window(app: &AppHandle) {
 }
 
 fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
+    crate::selection::debug_log("open_capture_overlay enter");
     windows::hide_toolbar(app);
     windows::hide_result(app);
-
-    // Keep the previously focused application as the frontmost one so the
-    // system menu bar does not switch to PickBar while the overlay is shown.
-    // The policy change is dispatched to the main event loop, so allow it to
-    // settle before taking the screenshot.
-    set_capture_activation_policy(app, true);
 
     if let Some(existing) = app.get_webview_window("capture") {
         let _ = existing.destroy();
@@ -828,14 +819,22 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     std::thread::sleep(Duration::from_millis(140));
 
     let t0 = std::time::Instant::now();
-    let sess = capture_virtual_screen()?;
+    let sess = capture_virtual_screen().map_err(|e| {
+        crate::selection::debug_log(&format!("capture_virtual_screen FAILED: {}", e));
+        e
+    })?;
+    crate::selection::debug_log(&format!(
+        "capture_virtual_screen OK {}x{} scale={}",
+        sess.width, sess.height, sess.scale
+    ));
     let capture_ms = t0.elapsed().as_millis();
-    let (ox, oy, w, h, scale) = (
+    let (ox, oy, w, h, scale, mi) = (
         sess.origin_x,
         sess.origin_y,
         sess.width,
         sess.height,
         sess.scale,
+        sess.menu_inset,
     );
     app.state::<AppState>()
         .diag
@@ -855,7 +854,12 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     .shadow(false)
     .visible(false)
     .build()
-    .map_err(|e| format!("无法打开截图遮罩窗: {}", e))?;
+    .map_err(|e| {
+        let msg = format!("无法打开截图遮罩窗: {}", e);
+        crate::selection::debug_log(&format!("capture window build FAILED: {}", msg));
+        msg
+    })?;
+    crate::selection::debug_log("capture window built");
 
     // Safety fallback in case CaptureView img onLoad fires before IPC listener is ready
     let app_fb = app.clone();
@@ -863,7 +867,7 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(260)).await;
         if let Some(win) = app_fb.get_webview_window("capture") {
             if !win.is_visible().unwrap_or(false) {
-                windows::position_capture_window(&app_fb, ox, oy, w, h, scale);
+                windows::position_capture_window(&app_fb, ox, oy, w, h, scale, mi);
             }
         }
     });
@@ -937,9 +941,12 @@ fn register_capture_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(
     let app_handle = app.clone();
     gs.on_shortcut(trimmed, move |_app, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
+            crate::selection::debug_log("capture shortcut pressed");
             let h = app_handle.clone();
             std::thread::spawn(move || {
-                let _ = open_capture_overlay(&h);
+                if let Err(e) = open_capture_overlay(&h) {
+                    crate::selection::debug_log(&format!("open_capture_overlay FAILED: {}", e));
+                }
             });
         }
     })
@@ -970,10 +977,11 @@ fn register_input_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(),
 /// while another app had focus). No-op when no capture session is active.
 fn register_escape_cancel(app: &AppHandle) {
     let gs = app.global_shortcut();
-    let _ = gs.on_shortcut("Escape", move |app, _shortcut, event| {
+    let result = gs.on_shortcut("Escape", move |app, _shortcut, event| {
         if event.state() != ShortcutState::Pressed {
             return;
         }
+        crate::selection::debug_log("escape shortcut pressed");
         let has_capture = app
             .state::<AppState>()
             .active_capture
@@ -981,7 +989,6 @@ fn register_escape_cancel(app: &AppHandle) {
             .map(|g| g.is_some())
             .unwrap_or(false);
         if has_capture {
-            set_capture_activation_policy(app, false);
             let app_handle = app.clone();
             let _ = app.run_on_main_thread(move || {
                 *app_handle.state::<AppState>().active_capture.lock().unwrap() = None;
@@ -991,6 +998,10 @@ fn register_escape_cancel(app: &AppHandle) {
             });
         }
     });
+    match result {
+        Ok(_) => crate::selection::debug_log("escape shortcut registered"),
+        Err(e) => crate::selection::debug_log(&format!("escape shortcut register FAILED: {}", e)),
+    }
 }
 
 fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1141,6 +1152,7 @@ pub fn run() {
         ))
         .setup(|app| {
             let handle = app.handle().clone();
+            configure_activation_policy(&handle);
             let cfg = load_config(&handle);
             let session = load_doubao_session(&handle);
             let is_logged_in = session.is_logged_in();
@@ -1229,6 +1241,19 @@ pub fn run() {
             start_listener(
                 selection_ctrl,
                 Arc::new(move |signal| {
+                    // Escape must bypass the "capture overlay active" guard below,
+                    // otherwise the signal that cancels the overlay is dropped by
+                    // the overlay itself.
+                    if matches!(signal, SelectionSignal::Escape) {
+                        let app_esc = app_for_sel.clone();
+                        let _ = app_for_sel.run_on_main_thread(move || {
+                            *app_esc.state::<AppState>().active_capture.lock().unwrap() = None;
+                            if let Some(w) = app_esc.get_webview_window("capture") {
+                                let _ = w.destroy();
+                            }
+                        });
+                        return;
+                    }
                     if app_for_sel
                         .state::<AppState>()
                         .active_capture
@@ -1252,6 +1277,7 @@ pub fn run() {
                                 st.doubao.cancel_current_stream();
                             }
                         }
+                        SelectionSignal::Escape => {}
                     }
                 }),
             );

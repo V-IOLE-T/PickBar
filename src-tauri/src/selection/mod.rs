@@ -21,6 +21,8 @@ pub struct SelectionPayload {
 pub enum SelectionSignal {
     Selected(SelectionPayload),
     OutsideClick,
+    /// Escape pressed (used to cancel an active capture overlay on macOS).
+    Escape,
 }
 
 pub struct SelectionControl {

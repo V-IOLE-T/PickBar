@@ -48,6 +48,11 @@ const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
+const K_CG_EVENT_KEY_DOWN: u32 = 10;
+/// CGEventField::kCGKeyboardEventKeycode
+const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+/// kVK_Escape
+const K_VK_ESCAPE: i64 = 0x35;
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
@@ -81,6 +86,7 @@ extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
@@ -129,6 +135,8 @@ extern "C" {
 enum MacHookAction {
     SelectionCandidate { x: i32, y: i32 },
     OutsideClick,
+    /// Escape key pressed while the OCR overlay may be active.
+    Escape,
 }
 
 struct TapContext {
@@ -327,6 +335,16 @@ extern "C" fn event_tap_callback(
                 let _ = ctx.tx.send(MacHookAction::OutsideClick);
             }
         }
+        // Carbon's RegisterEventHotKey does not reliably deliver modifier-less
+        // hotkeys (Escape) through the global-shortcut plugin. We already have a
+        // listen-only HID event tap, so detect Escape here and let the app cancel
+        // the capture overlay. No-op when nothing is being captured.
+        K_CG_EVENT_KEY_DOWN => {
+            let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+            if keycode == K_VK_ESCAPE {
+                let _ = ctx.tx.send(MacHookAction::Escape);
+            }
+        }
         _ => {}
     }
 
@@ -360,7 +378,8 @@ pub fn start_listener(
             let mask: CGEventMask = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
                 | (1u64 << K_CG_EVENT_LEFT_MOUSE_UP)
                 | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
-                | (1u64 << K_CG_EVENT_SCROLL_WHEEL);
+                | (1u64 << K_CG_EVENT_SCROLL_WHEEL)
+                | (1u64 << K_CG_EVENT_KEY_DOWN);
 
             let tap = CGEventTapCreate(
                 K_CG_HID_EVENT_TAP,
@@ -400,6 +419,10 @@ pub fn start_listener(
                 match action {
                     MacHookAction::OutsideClick => {
                         on_signal(SelectionSignal::OutsideClick);
+                    }
+                    MacHookAction::Escape => {
+                        debug_log("escape key -> cancel capture signal");
+                        on_signal(SelectionSignal::Escape);
                     }
                     MacHookAction::SelectionCandidate { x, y } => {
                         if !control.enabled.load(Ordering::SeqCst) {

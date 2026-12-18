@@ -415,6 +415,7 @@ pub fn position_capture_window(
     width: u32,
     height: u32,
     scale: f32,
+    _menu_inset: i32,
 ) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -459,16 +460,17 @@ pub fn position_capture_window(
             let scale = if scale > 0.0 { scale } else { 1.0 };
             let logical_w = ((width as f32 / scale).round() as u32).max(1);
             let logical_h = ((height as f32 / scale).round() as u32).max(1);
-            // Tauri/tao positions macOS windows via setFrameTopLeftPoint(NSPoint(x, main_h - y)),
-            // so a raw Quartz origin_y only lines up on the main display. On a
-            // secondary monitor (e.g. origin_y=-44) it would drift. Convert the
-            // Quartz bottom-left origin into the value tao expects by solving
-            // frame.origin.y = main_h - pass_y - logical_h == origin_y.
-            let main_h = core_graphics::display::CGDisplay::main()
-                .bounds()
-                .size
-                .height as i32;
-            let pass_y = main_h - origin_y - logical_h as i32;
+            // tao converts a LogicalPosition y through
+            // setFrameTopLeftPoint(x, main_h - y), so the value it receives is a
+            // TOP-DOWN screen coordinate. CGDisplay bounds origins are in the same
+            // global display coordinate space (main display top-left = 0,0), so
+            // origin_y can be passed directly. The earlier main_h-based formula
+            // treated origin_y as a Quartz bottom-left value; that only happens to
+            // work on the main display (origin_y == 0) and shifted the overlay
+            // ~36pt on secondary displays, painting a second menu-bar row.
+            // `menu_inset` is the number of logical points stripped from the top
+            // of the capture, so the visible image starts that far below origin_y.
+            let pass_y = origin_y + _menu_inset;
             let _ = win.set_position(LogicalPosition::new(origin_x, pass_y));
             let _ = win.set_size(LogicalSize::new(logical_w, logical_h));
             let _ = win.set_always_on_top(true);
