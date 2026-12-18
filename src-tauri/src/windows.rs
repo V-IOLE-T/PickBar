@@ -570,8 +570,40 @@ pub fn position_center_active_monitor(
     });
 }
 
-/// Position and show the fullscreen screenshot selection overlay across the full virtual desktop
+#[cfg(target_os = "macos")]
+fn set_capture_alpha(win: &WebviewWindow, alpha: f64) {
+    if let Ok(ns_window) = win.ns_window() {
+        unsafe {
+            let obj = ns_window as *mut objc2::runtime::AnyObject;
+            let _: () = objc2::msg_send![obj, setAlphaValue: alpha];
+        }
+    }
+}
+
+/// Synchronously toggle whether the capture window swallows mouse events.
+/// Tauri's `set_ignore_cursor_events` dispatches asynchronously to the main
+/// queue, which makes the alpha-0 -> opaque hand-off racy; setting the
+/// NSWindow flag directly inside our main-thread closure keeps both changes
+/// atomic from the window server's point of view.
+#[cfg(target_os = "macos")]
+fn set_capture_mouse_ignored(win: &WebviewWindow, ignore: bool) {
+    if let Ok(ns_window) = win.ns_window() {
+        unsafe {
+            let obj = ns_window as *mut objc2::runtime::AnyObject;
+            let _: () = objc2::msg_send![obj, setIgnoresMouseEvents: ignore];
+        }
+    }
+}
+
+/// Position the fullscreen screenshot selection overlay across the full virtual desktop
 /// (exact physical coordinates, topmost above taskbar, zero DPI drift).
+///
+/// On macOS the window is ordered front at alpha 0 (and ignores the mouse)
+/// instead of being shown directly: a WKWebView paints its white default
+/// backing / an empty page for the first frame(s) after `show()`, which reads
+/// as a full-screen flash. Keeping it invisible but on-screen lets the webview
+/// render the dimmed screenshot; `reveal_capture_window` then flips alpha to 1
+/// in a single step once that frame is actually painted.
 pub fn position_capture_window(
     app: &AppHandle,
     origin_x: i32,
@@ -579,7 +611,7 @@ pub fn position_capture_window(
     width: u32,
     height: u32,
     scale: f32,
-    _menu_inset: i32,
+    menu_inset: i32,
 ) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -634,12 +666,15 @@ pub fn position_capture_window(
             // ~36pt on secondary displays, painting a second menu-bar row.
             // `menu_inset` is the number of logical points stripped from the top
             // of the capture, so the visible image starts that far below origin_y.
-            let pass_y = origin_y + _menu_inset;
+            let pass_y = origin_y + menu_inset;
             let _ = win.set_position(LogicalPosition::new(origin_x, pass_y));
             let _ = win.set_size(LogicalSize::new(logical_w, logical_h));
             let _ = win.set_always_on_top(true);
+            // Start invisible so nothing is on screen until the real screenshot
+            // frame has been painted; see the doc comment above.
+            set_capture_mouse_ignored(&win, true);
+            set_capture_alpha(&win, 0.0);
             let _ = win.show();
-            let _ = win.set_focus();
         }
 
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -650,5 +685,25 @@ pub fn position_capture_window(
             let _ = win.show();
             let _ = win.set_focus();
         }
+    });
+}
+
+/// Reveal the capture overlay after its first real frame (the dimmed desktop
+/// screenshot) has been painted. On macOS this flips the alpha-0 window from
+/// `position_capture_window` to fully opaque in one step and only then gives
+/// it keyboard focus / mouse input; other platforms just focus it (they were
+/// already shown by `position_capture_window`).
+pub fn reveal_capture_window(app: &AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = app_handle.get_webview_window("capture") else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            set_capture_mouse_ignored(&win, false);
+            set_capture_alpha(&win, 1.0);
+        }
+        let _ = win.set_focus();
     });
 }

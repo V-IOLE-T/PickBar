@@ -398,7 +398,7 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
     // external monitor) renders and receives mouse events incorrectly on macOS.
     // Capturing one display at a time keeps the overlay on a single display with a
     // uniform scale factor — so the secondary monitor works and there is no zoom.
-    let (origin_x, origin_y, width, height, chosen_is_main) = {
+    let (origin_x, origin_y, width, _height, chosen_is_main, chosen_id) = {
         use core_graphics::display::CGDisplay;
         use core_graphics::event::CGEvent;
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -414,8 +414,11 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
             .map_err(|e| format!("获取显示器列表失败: {:?}", e))?;
 
         // Find the display containing the mouse; fall back to the main display.
-        let mut chosen: Option<(i32, i32, u32, u32, bool)> = None;
-        let mut main_bounds: Option<(i32, i32, u32, u32)> = None;
+        // Keep the CGDirectDisplayID too: we grab its pixels directly with
+        // CGDisplayCreateImage instead of shelling out to the flashy
+        // `screencapture` command.
+        let mut chosen: Option<(i32, i32, u32, u32, bool, u32)> = None;
+        let mut main_info: Option<(i32, i32, u32, u32, u32)> = None;
         for id in &displays {
             let d = CGDisplay::new(*id);
             let b = d.bounds();
@@ -424,7 +427,7 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
             let w = b.size.width as u32;
             let h = b.size.height as u32;
             if d.is_main() {
-                main_bounds = Some((x, y, w, h));
+                main_info = Some((x, y, w, h, *id));
             }
             if let Some(m) = mouse {
                 let inside = m.x >= b.origin.x
@@ -432,68 +435,76 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
                     && m.y >= b.origin.y
                     && m.y < b.origin.y + b.size.height;
                 if inside {
-                    chosen = Some((x, y, w, h, d.is_main()));
+                    chosen = Some((x, y, w, h, d.is_main(), *id));
                 }
             }
         }
         chosen
-            .or_else(|| main_bounds.map(|(x, y, w, h)| (x, y, w, h, true)))
+            .or_else(|| main_info.map(|(x, y, w, h, id)| (x, y, w, h, true, id)))
             .ok_or_else(|| "未找到可用的显示器".to_string())?
     };
 
-    let tmp = std::env::temp_dir().join(format!("pickbar_shot_{}.png", uuid::Uuid::new_v4()));
-    // screencapture -R takes LOGICAL point coordinates (x,y,w,h) relative to the
-    // global desktop origin. We pass the bounds of the single display under the
-    // cursor, so the capture and the overlay both live on one display/scale.
-    // Negative coordinates are supported (monitors placed left of the main one).
-    let rect = format!("{},{},{},{}", origin_x, origin_y, width, height);
-    let status = std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-R", &rect, tmp.to_str().unwrap_or("")])
-        .status()
-        .map_err(|e| format!("调用 macOS screencapture 失败: {}", e))?;
+    // Grab the display's pixels directly through CoreGraphics. Unlike
+    // `/usr/sbin/screencapture`, this does NOT play macOS's system screenshot
+    // flash animation, so entering the OCR overlay is seamless. The symbol is
+    // marked obsolete since macOS 15, but it still works and Rust links the C
+    // API directly (no compiler availability check). It returns the full
+    // display in PHYSICAL pixels in top-down BGRA byte order.
+    let (img_w, img_h, rgba) = {
+        use core_graphics::display::CGDisplay;
 
-    if !status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("截屏未授权或已取消，请在「系统设置 → 隐私与安全性 → 录屏」勾选 PickBar".to_string());
-    }
+        let d = CGDisplay::new(chosen_id);
+        let image = d.image().ok_or_else(|| {
+            "截屏失败，请确认已授权「系统设置 → 隐私与安全性 → 屏幕录制」".to_string()
+        })?;
 
-    let png_raw = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&tmp);
-    // Remove DPI metadata so WKWebView renders the overlay at 1:1 (no zoom).
-    let png_bytes = strip_png_dpi(&png_raw);
+        let w = image.width() as u32;
+        let h = image.height() as u32;
+        let data = image.data();
+        let bytes = data.bytes();
+        let row_len = image.bytes_per_row();
+        let row_bytes = w as usize * 4;
 
-    let decoder = png::Decoder::new(Cursor::new(&png_bytes));
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-    let raw = &buf[..info.buffer_size()];
-
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => raw.to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for c in raw.chunks_exact(3) {
-                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+        // Convert BGRA (row-padded) to tightly packed opaque RGBA so the rest
+        // of the pipeline (scale / menu-bar crop / PNG preview) matches what
+        // screencapture's decoded PNG used to produce.
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            let src_off = y * row_len;
+            if src_off + row_bytes > bytes.len() {
+                break;
             }
-            out
+            let src = &bytes[src_off..src_off + row_bytes];
+            let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
+            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
         }
-        _ => return Err("不支持的 macOS 截屏像素格式".to_string()),
+        (w, h, out)
     };
 
-    // `width`/`height` from CGDisplay bounds are LOGICAL points; the decoded PNG is
-    // PHYSICAL pixels (2x on Retina, 1x on external). Derive the real scale from
-    // their ratio so the overlay can be sized in logical points while crop stays in
-    // physical pixels. This fixes the "zoomed-in 2x" overlay on the Retina main screen.
+    // Encode the RGBA buffer to PNG for the zero-copy preview protocol and
+    // strip DPI metadata so WKWebView renders the overlay at 1:1 (no zoom).
+    let png_bytes = strip_png_dpi(&encode_rgba_to_png(&rgba, img_w, img_h)?);
+
+    // `width`/`height` from CGDisplay bounds are LOGICAL points; the captured
+    // image is PHYSICAL pixels (2x on Retina, 1x on external). Derive the real
+    // scale from their ratio so the overlay can be sized in logical points
+    // while crop stays in physical pixels. This fixes the "zoomed-in 2x"
+    // overlay on the Retina main screen.
     let scale = if width > 0 {
-        (info.width as f32 / width as f32).max(1.0)
+        (img_w as f32 / width as f32).max(1.0)
     } else {
         1.0
     };
 
     // macOS constrains a borderless window to the screen's visibleFrame, which
     // starts *below* the menu bar (33 logical points on notch MacBooks; equals
-    // NSScreen.main.frame.maxY - visibleFrame.maxY). `screencapture -R` however
-    // captures from the display origin and therefore includes the menu bar.
+    // NSScreen.main.frame.maxY - visibleFrame.maxY). The CGDisplay capture
+    // starts at the display origin and therefore includes the menu bar.
     // Drawing that PNG at 1:1 would paint a second, duplicated menu bar under
     // the real one. Remove the strip from the capture itself: the overlay window
     // is then placed at the visibleFrame top by position_capture_window and the
@@ -508,15 +519,15 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
         width,
         if chosen_is_main { 33 } else { 0 },
     );
-    let crop_rows = ((menu_points as f32 * scale).round() as u32).min(info.height / 4);
+    let crop_rows = ((menu_points as f32 * scale).round() as u32).min(img_h / 4);
     let (rgba, preview_bytes, cap_height) = if crop_rows > 0 {
-        let offset = crop_rows as usize * (info.width as usize) * 4;
+        let offset = crop_rows as usize * (img_w as usize) * 4;
         let clipped: Vec<u8> = rgba[offset.min(rgba.len())..].to_vec();
-        let h = info.height - crop_rows;
-        let png = encode_rgba_to_png(&clipped, info.width, h)?;
+        let h = img_h - crop_rows;
+        let png = encode_rgba_to_png(&clipped, img_w, h)?;
         (clipped, png, h)
     } else {
-        (rgba, png_bytes, info.height)
+        (rgba, png_bytes, img_h)
     };
 
     let menu_inset = if crop_rows > 0 { menu_points } else { 0 };
@@ -524,7 +535,7 @@ fn capture_macos() -> Result<ScreenCaptureSession, String> {
     Ok(ScreenCaptureSession {
         origin_x,
         origin_y,
-        width: info.width,
+        width: img_w,
         height: cap_height,
         scale,
         menu_inset,

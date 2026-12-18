@@ -420,14 +420,25 @@ fn get_capture_session(state: State<'_, AppState>) -> Option<ScreenCaptureSessio
 
 #[tauri::command]
 fn show_capture_window(app: AppHandle, state: State<'_, AppState>) {
-    let bounds = state
-        .active_capture
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|s| (s.origin_x, s.origin_y, s.width, s.height, s.scale, s.menu_inset));
-    if let Some((ox, oy, w, h, scale, mi)) = bounds {
-        windows::position_capture_window(&app, ox, oy, w, h, scale, mi);
+    // macOS: the overlay window is already on screen at alpha 0 (see
+    // windows::position_capture_window); flip it opaque now that the webview
+    // has painted the real screenshot frame.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &state;
+        windows::reveal_capture_window(&app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let bounds = state
+            .active_capture
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.origin_x, s.origin_y, s.width, s.height, s.scale, s.menu_inset));
+        if let Some((ox, oy, w, h, scale, mi)) = bounds {
+            windows::position_capture_window(&app, ox, oy, w, h, scale, mi);
+        }
     }
 }
 
@@ -861,13 +872,30 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     })?;
     crate::selection::debug_log("capture window built");
 
-    // Safety fallback in case CaptureView img onLoad fires before IPC listener is ready
+    // macOS: order the overlay front right away at alpha 0 so WKWebView starts
+    // rendering the screenshot while still invisible. CaptureView calls
+    // show_capture_window once the first real frame is painted; that flips the
+    // window opaque in one step, so no blank/white/black frame is ever shown.
+    #[cfg(target_os = "macos")]
+    windows::position_capture_window(app, ox, oy, w, h, scale, mi);
+
+    // Safety fallback in case the webview never reports a painted frame.
     let app_fb = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(260)).await;
-        if let Some(win) = app_fb.get_webview_window("capture") {
-            if !win.is_visible().unwrap_or(false) {
-                windows::position_capture_window(&app_fb, ox, oy, w, h, scale, mi);
+        #[cfg(target_os = "macos")]
+        {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if app_fb.get_webview_window("capture").is_some() {
+                windows::reveal_capture_window(&app_fb);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            if let Some(win) = app_fb.get_webview_window("capture") {
+                if !win.is_visible().unwrap_or(false) {
+                    windows::position_capture_window(&app_fb, ox, oy, w, h, scale, mi);
+                }
             }
         }
     });
