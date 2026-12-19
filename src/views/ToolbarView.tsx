@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type MouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -16,10 +16,13 @@ const ACTION_ICON: Record<string, JSX.Element> = {
   copy: <Copy size={14} />
 }
 
+const IS_MAC = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent)
+
 export function ToolbarView() {
   const [config, setConfig] = useState<AppConfig | null>(null)
   const [selection, setSelection] = useState<SelectionPayload | null>(null)
   const [speaking, setSpeaking] = useState(false)
+  const gripRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     document.body.className = 'view-transparent'
@@ -72,12 +75,56 @@ export function ToolbarView() {
     return list
   }, [config, selection?.editable])
 
+  // On macOS the native side intercepts mouse-downs on the grip synchronously
+  // (see install_toolbar_drag_monitor) so the drag starts from the real event
+  // on the very first click. Keep it in sync with the grip's current rect as
+  // the window is resized/re-centered for different action sets.
+  useEffect(() => {
+    if (!IS_MAC) return
+    const report = () => {
+      const el = gripRef.current
+      if (!el) return
+      // Layout box (ignores the popIn scale transform) so the native hit-rect
+      // is correct even while the pill is animating in.
+      let x = 0
+      let y = 0
+      let node: HTMLElement | null = el
+      while (node) {
+        x += node.offsetLeft
+        y += node.offsetTop
+        node = node.offsetParent as HTMLElement | null
+      }
+      void invoke('set_toolbar_drag_region', {
+        x,
+        y,
+        width: el.offsetWidth,
+        height: el.offsetHeight
+      }).catch(() => {})
+    }
+    report()
+    const ro = new ResizeObserver(report)
+    ro.observe(document.documentElement)
+    if (gripRef.current) ro.observe(gripRef.current)
+    const raf = requestAnimationFrame(report)
+    // popIn animation settles after ~120ms; report once more afterwards.
+    const settle = window.setTimeout(report, 180)
+    return () => {
+      ro.disconnect()
+      cancelAnimationFrame(raf)
+      window.clearTimeout(settle)
+    }
+  }, [actions.length])
+
   // Let the OS move the toolbar window natively (temporary: the next selection
   // repositions it near the cursor again). Native drag keeps smooth 1:1 tracking
   // on both macOS and Windows and works without stealing focus from the app.
+  // On macOS the drag is started natively from the mouse-down event; calling
+  // the async startDragging command here as well would race with activation
+  // and make the first click jump the window.
   const handleDragStart = (e: MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     e.preventDefault()
+    if (IS_MAC) return
     void getCurrentWindow().startDragging()
   }
 
@@ -109,6 +156,7 @@ export function ToolbarView() {
     <div className="toolbar-shell">
       <div className="toolbar-pill" role="toolbar" aria-label="轻划工具栏">
         <div
+          ref={gripRef}
           className="toolbar-grip"
           role="button"
           aria-label="拖动工具栏"

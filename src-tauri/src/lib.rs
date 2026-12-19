@@ -590,6 +590,13 @@ fn hide_toolbar_window(app: AppHandle) {
     windows::hide_toolbar(&app);
 }
 
+/// The toolbar frontend reports where its drag grip currently sits so the
+/// macOS native drag monitor knows which clicks should start a window drag.
+#[tauri::command]
+fn set_toolbar_drag_region(x: f64, y: f64, width: f64, height: f64) {
+    windows::set_toolbar_drag_region(x, y, width, height);
+}
+
 #[tauri::command]
 fn hide_result_window(app: AppHandle, state: State<'_, AppState>) {
     state.doubao.cancel_current_stream();
@@ -1108,6 +1115,7 @@ pub fn run() {
 
             if let Some(toolbar_win) = app.get_webview_window("toolbar") {
                 windows::configure_no_activate_window(&toolbar_win);
+                windows::install_toolbar_drag_monitor(&toolbar_win);
             }
 
             // Apply true OS dark/light theme immediately to all windows & start watcher
@@ -1237,6 +1245,7 @@ pub fn run() {
             cancel_ai_stream,
             set_result_pinned,
             hide_toolbar_window,
+            set_toolbar_drag_region,
             hide_result_window,
             copy_text,
             replace_selection_text,
