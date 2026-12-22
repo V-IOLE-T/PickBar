@@ -632,6 +632,66 @@ struct AxSelection {
     /// app supports AXBoundsForRange. Used to tell a fresh selection from a
     /// stale one.
     bounds: Option<CGRect>,
+    /// Text of the current `AXSelectedTextRange`, taken from the element's
+    /// own `AXValue` (or `AXStringForRange`). WebKit/Chromium can update the
+    /// selected range and its bounds before refreshing `AXSelectedText`, so
+    /// the latter may still hold the previous selection; this field is aligned
+    /// with the range that `bounds` was computed from.
+    range_text: Option<String>,
+}
+
+/// Slice `text` by an AX text range. Accessibility ranges are measured in
+/// UTF-16 code units (the same unit as NSString/CFString lengths).
+fn slice_utf16(text: &str, location: isize, length: isize) -> Option<String> {
+    if location < 0 || length <= 0 {
+        return None;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let start = location as usize;
+    let end = start.checked_add(length as usize)?;
+    if end > units.len() {
+        return None;
+    }
+    String::from_utf16(&units[start..end]).ok()
+}
+
+/// Read the text that the focused element has for the given selected range.
+/// Prefers the cheap `AXStringForRange` parameterized attribute and falls back
+/// to slicing the element's `AXValue`.
+unsafe fn read_ax_range_text(focused: AXUIElementRef, range_val: CFTypeRef, range: CFRange) -> Option<String> {
+    let attr_string = make_cf_string(b"AXStringForRange\0");
+    let mut str_val: CFTypeRef = ptr::null();
+    let ok = AXUIElementCopyParameterizedAttributeValue(
+        focused,
+        attr_string,
+        range_val,
+        &mut str_val,
+    ) == 0
+        && !str_val.is_null();
+    CFRelease(attr_string);
+    if ok {
+        let out = cf_string_to_rust(str_val);
+        CFRelease(str_val);
+        // Guard against elements that ignore the parameter and return the
+        // whole document: only accept a string with the requested length.
+        if let Some(out) = out {
+            if out.encode_utf16().count() == range.length as usize {
+                return Some(out);
+            }
+        }
+    }
+
+    let attr_value = make_cf_string(b"AXValue\0");
+    let mut value_val: CFTypeRef = ptr::null();
+    let ok = AXUIElementCopyAttributeValue(focused, attr_value, &mut value_val) == 0
+        && !value_val.is_null();
+    CFRelease(attr_value);
+    if !ok {
+        return None;
+    }
+    let full = cf_string_to_rust(value_val);
+    CFRelease(value_val);
+    full.and_then(|s| slice_utf16(&s, range.location, range.length))
 }
 
 fn read_via_ax() -> Option<AxSelection> {
@@ -688,6 +748,7 @@ fn read_via_ax() -> Option<AxSelection> {
         // elements don't implement AXSelectedTextRange / AXBoundsForRange;
         // then bounds stays None and the caller falls back to other checks.
         let mut bounds: Option<CGRect> = None;
+        let mut range_text: Option<String> = None;
         let attr_range = make_cf_string(b"AXSelectedTextRange\0");
         let mut range_val: CFTypeRef = ptr::null();
         if AXUIElementCopyAttributeValue(focused, attr_range, &mut range_val) == 0
@@ -699,6 +760,11 @@ fn read_via_ax() -> Option<AxSelection> {
                 K_AX_VALUE_CFRANGE_TYPE,
                 &mut range as *mut CFRange as *mut c_void,
             ) {
+                // Read the text the element itself has for this range. It is
+                // tied to the range (and therefore to the bounds below), so it
+                // stays correct even when AXSelectedText lags behind.
+                range_text = read_ax_range_text(focused, range_val, range);
+
                 let attr_bounds = make_cf_string(b"AXBoundsForRange\0");
                 let mut bounds_val: CFTypeRef = ptr::null();
                 if AXUIElementCopyParameterizedAttributeValue(
@@ -730,6 +796,7 @@ fn read_via_ax() -> Option<AxSelection> {
             text,
             editable,
             bounds,
+            range_text,
         })
     }
 }
@@ -785,6 +852,38 @@ fn ax_selection_matches_drag(down: (i32, i32), up: (i32, i32), rect: CGRect) -> 
     rect.size.height <= drag_span + 56.0
 }
 
+/// Resolve the text that actually belongs to the current AX selection range.
+///
+/// `bounds_ok` tells whether the range's on-screen rect matches the drag that
+/// just ended. When it does, the range is known to be fresh; if
+/// `AXSelectedText` disagrees with the text the element reports for that same
+/// range, the former is stale and the range text is returned instead.
+fn ax_selection_text_for_drag(sel: &AxSelection, bounds_ok: bool) -> Option<String> {
+    if !bounds_ok {
+        return None;
+    }
+    match sel.range_text.as_deref() {
+        Some(range_text) if !range_text.trim().is_empty() => {
+            if range_text == sel.text {
+                Some(sel.text.clone())
+            } else {
+                Some(range_text.to_string())
+            }
+        }
+        // The element exposes a range but no text for it while AXSelectedText
+        // is non-empty: treat this as inconsistent rather than trusting the
+        // latter.
+        Some(_) => None,
+        None => {
+            if sel.text.trim().is_empty() {
+                None
+            } else {
+                Some(sel.text.clone())
+            }
+        }
+    }
+}
+
 /// Text of the most recent capture, used as a fallback freshness signal for
 /// apps that don't support AXBoundsForRange.
 static LAST_CAPTURED_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -827,17 +926,32 @@ fn read_selected_text_macos(
     };
 
     if let Some(sel) = read_via_ax() {
-        if !sel.text.trim().is_empty() {
+        let range_text = sel
+            .range_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let has_range_text = range_text.is_some();
+        if !sel.text.trim().is_empty() || has_range_text {
             // Decide whether the AX text belongs to the selection that was
             // just made. It is suspicious when the reported selection bounds
-            // don't match the drag, or when AX repeats the exact text of the
-            // previous capture (which is what a lagging accessibility tree
-            // reports after a new selection was made).
-            let repeated = last_captured_text().as_deref() == Some(sel.text.as_str());
+            // don't match the drag, when AXSelectedText disagrees with the
+            // text of the current AXSelectedTextRange (WebKit can refresh the
+            // range and bounds before AXSelectedText), or when AX repeats the
+            // exact text of the previous capture without a range to back it.
             let bounds_ok = matches_anchors(sel.bounds);
-            if bounds_ok && (!repeated || drag_anchors.is_none()) {
-                remember_captured_text(&sel.text);
-                return Some((sel.text, sel.editable));
+            let text_matches_range = match range_text {
+                Some(rt) => rt == sel.text,
+                None => true,
+            };
+            if bounds_ok && text_matches_range {
+                let repeated = last_captured_text().as_deref() == Some(sel.text.as_str());
+                if !repeated || drag_anchors.is_none() || has_range_text {
+                    remember_captured_text(&sel.text);
+                    return Some((sel.text, sel.editable));
+                }
+            }
+            if bounds_ok && has_range_text && !text_matches_range {
+                debug_log("AXSelectedText stale -> probe live selection via clipboard");
             }
 
             // 1) Ask the app for its live selection via Cmd+C: the app copies
@@ -846,18 +960,30 @@ fn read_selected_text_macos(
                 remember_captured_text(&live);
                 return Some((live, sel.editable));
             }
-            // 2) Copy isn't available here: give the app a moment to publish
-            //    the new selection to its accessibility tree, then re-read.
-            thread::sleep(Duration::from_millis(120));
-            if let Some(recheck) = read_via_ax() {
-                if !recheck.text.trim().is_empty() && matches_anchors(recheck.bounds) {
-                    remember_captured_text(&recheck.text);
-                    return Some((recheck.text, recheck.editable));
+            // 2) Copy isn't available here. If the range's bounds match the
+            //    drag, the range itself is fresh, so its text is the best
+            //    replacement for a lagging AXSelectedText.
+            if bounds_ok {
+                if let Some(rt) = range_text {
+                    remember_captured_text(rt);
+                    return Some((rt.to_string(), sel.editable));
                 }
             }
-            // 3) Last resort: only fall back to the initial AX text when its
-            //    bounds were not known to be out-of-range for this drag.
-            if bounds_ok {
+            // 3) Otherwise give the app a moment to publish the new selection
+            //    to its accessibility tree, then re-read.
+            thread::sleep(Duration::from_millis(120));
+            if let Some(recheck) = read_via_ax() {
+                if let Some(text) =
+                    ax_selection_text_for_drag(&recheck, matches_anchors(recheck.bounds))
+                {
+                    remember_captured_text(&text);
+                    return Some((text, recheck.editable));
+                }
+            }
+            // 4) Last resort: only fall back to the initial AX text when its
+            //    bounds were not known to be out-of-range for this drag and no
+            //    conflicting range text was observed.
+            if bounds_ok && sel.range_text.is_none() && !sel.text.trim().is_empty() {
                 remember_captured_text(&sel.text);
                 return Some((sel.text, sel.editable));
             }
@@ -986,5 +1112,72 @@ mod tests {
     fn fresh_multi_line_drag_matches() {
         let bounds = rect(100.0, 200.0, 260.0, 66.0);
         assert!(ax_selection_matches_drag((105, 211), (250, 266), bounds));
+    }
+
+    fn selection(text: &str, range_text: Option<&str>) -> AxSelection {
+        AxSelection {
+            text: text.to_string(),
+            editable: false,
+            bounds: Some(rect(100.0, 200.0, 180.0, 22.0)),
+            range_text: range_text.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn slice_utf16_uses_utf16_offsets() {
+        // CJK characters are one UTF-16 unit each; emoji are surrogate pairs.
+        let text = "前文算法名😀后文";
+        assert_eq!(slice_utf16(text, 2, 3).as_deref(), Some("算法名"));
+        assert_eq!(slice_utf16(text, 5, 2).as_deref(), Some("😀"));
+        assert_eq!(slice_utf16(text, 2, 0), None);
+        assert_eq!(slice_utf16(text, 100, 1), None);
+    }
+
+    #[test]
+    fn stale_ax_text_is_replaced_by_current_range_text() {
+        // Regression: WebKit/CodeMirror had already moved the selection range
+        // to the algorithm name (so its bounds matched the drag) while
+        // AXSelectedText still returned the previously selected passage.
+        let sel = selection(
+            "展开成可训练网络。第 k\nk\n步迭代为\nγ\n(\nk\n+\n1\n)",
+            Some("Learned Iterative Shrinkage–Thresholding Algorithm"),
+        );
+        assert_eq!(
+            ax_selection_text_for_drag(&sel, true).as_deref(),
+            Some("Learned Iterative Shrinkage–Thresholding Algorithm")
+        );
+    }
+
+    #[test]
+    fn consistent_range_text_keeps_ax_text() {
+        let sel = selection("algorithm name", Some("algorithm name"));
+        assert_eq!(
+            ax_selection_text_for_drag(&sel, true).as_deref(),
+            Some("algorithm name")
+        );
+    }
+
+    #[test]
+    fn missing_range_text_falls_back_to_ax_text() {
+        let sel = selection("algorithm name", None);
+        assert_eq!(
+            ax_selection_text_for_drag(&sel, true).as_deref(),
+            Some("algorithm name")
+        );
+    }
+
+    #[test]
+    fn conflicting_or_stale_bounds_are_not_trusted() {
+        // Bounds no longer match the drag: never return text for it.
+        let sel = selection(
+            "展开成可训练网络。第 k",
+            Some("Learned Iterative Shrinkage–Thresholding Algorithm"),
+        );
+        assert_eq!(ax_selection_text_for_drag(&sel, false), None);
+
+        // A range that yields no text while AXSelectedText is non-empty is
+        // treated as inconsistent, forcing the clipboard probe instead.
+        let empty_range = selection("stale text", Some("   "));
+        assert_eq!(ax_selection_text_for_drag(&empty_range, true), None);
     }
 }
