@@ -69,6 +69,20 @@ fn default_bilibili_model() -> String {
     "Index-Translate-35B-A3B".to_string()
 }
 
+fn default_capture_action() -> String {
+    "choose".to_string()
+}
+
+/// What happens right after the user finishes a screenshot region selection:
+/// `choose` keeps the action bar (original behavior), while the `ocr_*` values
+/// auto-run that vision action immediately without showing the bar.
+pub fn normalize_capture_default_action(raw: &str) -> String {
+    match raw {
+        "ocr_translate" | "ocr_extract" | "ocr_explain" => raw.to_string(),
+        _ => default_capture_action(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -82,6 +96,8 @@ pub struct AppConfig {
     pub shortcut: String,
     #[serde(default = "default_capture_shortcut")]
     pub capture_shortcut: String,
+    #[serde(default = "default_capture_action")]
+    pub capture_default_action: String,
     #[serde(default = "default_input_shortcut")]
     pub input_shortcut: String,
     #[serde(default = "default_tts_voice")]
@@ -109,6 +125,7 @@ impl Default for AppConfig {
             theme: "system".to_string(),
             shortcut: "Alt+D".to_string(),
             capture_shortcut: default_capture_shortcut(),
+            capture_default_action: default_capture_action(),
             input_shortcut: default_input_shortcut(),
             tts_voice: default_tts_voice(),
             auto_launch: false,
@@ -237,6 +254,8 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
     {
         cfg.enabled_actions = AppConfig::default().enabled_actions;
     }
+    cfg.capture_default_action =
+        normalize_capture_default_action(&cfg.capture_default_action);
     cfg
 }
 
@@ -272,4 +291,26 @@ pub fn clear_doubao_session(app: &AppHandle) -> Result<(), String> {
         let _ = fs::remove_file(path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_default_action_defaults_to_choose_for_legacy_configs() {
+        let mut legacy = serde_json::to_value(AppConfig::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("captureDefaultAction");
+        let parsed: AppConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.capture_default_action, "choose");
+    }
+
+    #[test]
+    fn capture_default_action_normalizes_unknown_values() {
+        assert_eq!(normalize_capture_default_action("ocr_translate"), "ocr_translate");
+        assert_eq!(normalize_capture_default_action("ocr_extract"), "ocr_extract");
+        assert_eq!(normalize_capture_default_action("ocr_explain"), "ocr_explain");
+        assert_eq!(normalize_capture_default_action("choose"), "choose");
+        assert_eq!(normalize_capture_default_action("bogus"), "choose");
+    }
 }

@@ -20,7 +20,13 @@ pub struct SelectionPayload {
 #[derive(Debug, Clone)]
 pub enum SelectionSignal {
     Selected(SelectionPayload),
+    /// A real click outside PickBar (left/right button): dismisses both the
+    /// floating toolbar and the unpinned result popup.
     OutsideClick,
+    /// Mouse-wheel / trackpad scrolling outside PickBar: dismisses the floating
+    /// toolbar only, so the translation result popup stays on screen while the
+    /// user scrolls through other apps.
+    ScrollOutside,
     /// Escape pressed (used to cancel an active capture overlay on macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Escape,

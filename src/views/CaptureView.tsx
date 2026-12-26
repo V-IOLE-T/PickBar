@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { FileText, Languages, Lightbulb, X } from 'lucide-react'
-import { ScreenCaptureSession } from '../types'
+import {
+  AppConfig,
+  CAPTURE_DEFAULT_ACTIONS,
+  CaptureDefaultAction,
+  ScreenCaptureSession
+} from '../types'
 
 interface Rect {
   x: number
@@ -15,9 +20,13 @@ export function CaptureView() {
   const [dragging, setDragging] = useState(false)
   const [rect, setRect] = useState<Rect | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  // "choose" = show the action bar after selection (original behavior);
+  // any ocr_* value = auto-run that action as soon as the drag is released.
+  const [defaultAction, setDefaultAction] = useState<CaptureDefaultAction>('choose')
 
   const startRef = useRef<{ x: number; y: number } | null>(null)
   const shownRef = useRef(false)
+  const submittingRef = useRef(false)
 
   const revealWindowOnce = () => {
     if (shownRef.current) return
@@ -60,6 +69,11 @@ export function CaptureView() {
       }
       setSession(sess)
     })
+    invoke<AppConfig>('get_config')
+      .then((cfg) => {
+        if (cfg.captureDefaultAction) setDefaultAction(cfg.captureDefaultAction)
+      })
+      .catch(() => {})
 
     // Safety net: ensure overlay becomes visible even if img load never fires
     const fallbackTimer = setTimeout(
@@ -80,27 +94,32 @@ export function CaptureView() {
     }
   }, [])
 
-  const submitAction = async (action: 'ocr_translate' | 'ocr_extract' | 'ocr_explain') => {
-    if (!session || !rect || rect.w < 8 || rect.h < 8 || submitting) return
+  const submitAction = async (
+    action: 'ocr_translate' | 'ocr_extract' | 'ocr_explain',
+    targetRect?: Rect
+  ) => {
+    const r = targetRect ?? rect
+    if (!session || !r || r.w < 8 || r.h < 8 || submittingRef.current) return
+    submittingRef.current = true
     setSubmitting(true)
     const vw = Math.max(window.innerWidth, 1)
     const vh = Math.max(window.innerHeight, 1)
     const scaleX = session.width / vw
     const scaleY = session.height / vh
 
-    const px = Math.max(0, Math.round(rect.x * scaleX))
-    const py = Math.max(0, Math.round(rect.y * scaleY))
-    const pw = Math.max(4, Math.round(rect.w * scaleX))
-    const ph = Math.max(4, Math.round(rect.h * scaleY))
+    const px = Math.max(0, Math.round(r.x * scaleX))
+    const py = Math.max(0, Math.round(r.y * scaleY))
+    const pw = Math.max(4, Math.round(r.w * scaleX))
+    const ph = Math.max(4, Math.round(r.h * scaleY))
     // On macOS, position_near_cursor and session.originX/Y/menuInset are in logical points,
     // whereas on Windows they are in physical virtual-desktop pixels.
     const isMac = /Mac/i.test(navigator.userAgent)
     const anchorX = isMac
-      ? session.originX + Math.round(rect.x + rect.w / 2)
-      : session.originX + Math.round((rect.x + rect.w / 2) * scaleX)
+      ? session.originX + Math.round(r.x + r.w / 2)
+      : session.originX + Math.round((r.x + r.w / 2) * scaleX)
     const anchorY = isMac
-      ? session.originY + (session.menuInset ?? 0) + Math.round(rect.y + rect.h)
-      : session.originY + Math.round((rect.y + rect.h) * scaleY)
+      ? session.originY + (session.menuInset ?? 0) + Math.round(r.y + r.h)
+      : session.originY + Math.round((r.y + r.h) * scaleY)
 
     try {
       await invoke('submit_screen_capture', {
@@ -116,6 +135,15 @@ export function CaptureView() {
       void invoke('cancel_screen_capture')
     }
   }
+
+  // Auto mode: as soon as a valid region is selected (drag released), run the
+  // configured default action right away instead of waiting for a bar click.
+  useEffect(() => {
+    if (defaultAction === 'choose' || dragging || !session || submitting) return
+    if (!rect || rect.w < 8 || rect.h < 8) return
+    void submitAction(defaultAction, rect)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [defaultAction, dragging, session, submitting, rect])
 
   useEffect(() => {
     const onEnter = (e: KeyboardEvent) => {
@@ -153,15 +181,27 @@ export function CaptureView() {
     setRect({ x, y, w, h })
   }
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!dragging) return
     setDragging(false)
-    if (rect && (rect.w < 8 || rect.h < 8)) {
+    const start = startRef.current
+    startRef.current = null
+    if (!start) return
+    const x = Math.min(start.x, e.clientX)
+    const y = Math.min(start.y, e.clientY)
+    const w = Math.abs(e.clientX - start.x)
+    const h = Math.abs(e.clientY - start.y)
+    if (w < 8 || h < 8) {
       setRect(null)
+      return
     }
+    setRect({ x, y, w, h })
   }
 
   const hasSelection = Boolean(rect && rect.w >= 8 && rect.h >= 8)
+  const autoMode = defaultAction !== 'choose'
+  const autoHint =
+    CAPTURE_DEFAULT_ACTIONS.find((a) => a.id === defaultAction)?.hint ?? ''
 
   // Compute action bar position cleanly inside viewport
   let barLeft = 0
@@ -205,7 +245,9 @@ export function CaptureView() {
 
       {!hasSelection && (
         <div className="capture-guide-pill">
-          拖拽框选图片或文字区域 · 豆包原生识图翻译 / OCR · 右键或 Esc 取消
+          {autoMode
+            ? `拖拽框选图片或文字区域 · 松手后自动${autoHint} · 右键或 Esc 取消`
+            : '拖拽框选图片或文字区域 · 豆包原生识图翻译 / OCR · 右键或 Esc 取消'}
         </div>
       )}
 
@@ -226,7 +268,7 @@ export function CaptureView() {
         </div>
       )}
 
-      {hasSelection && !dragging && (
+      {hasSelection && !dragging && !autoMode && (
         <div
           className="capture-action-bar"
           style={{ left: barLeft, top: barTop }}

@@ -159,6 +159,8 @@ enum MacHookAction {
         down_y: i32,
     },
     OutsideClick,
+    /// Wheel / trackpad scroll outside PickBar (dismisses toolbar only).
+    ScrollOutside,
     /// Escape key pressed while the OCR overlay may be active.
     Escape,
 }
@@ -366,9 +368,16 @@ extern "C" fn event_tap_callback(
                 });
             }
         }
-        K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_SCROLL_WHEEL => {
+        K_CG_EVENT_RIGHT_MOUSE_DOWN => {
             if !is_point_in_own_process(loc.x, loc.y) {
                 let _ = ctx.tx.send(MacHookAction::OutsideClick);
+            }
+        }
+        K_CG_EVENT_SCROLL_WHEEL => {
+            // Scrolling other apps must not dismiss the translation result
+            // popup; only the floating selection toolbar is hidden.
+            if !is_point_in_own_process(loc.x, loc.y) {
+                let _ = ctx.tx.send(MacHookAction::ScrollOutside);
             }
         }
         // Carbon's RegisterEventHotKey does not reliably deliver modifier-less
@@ -469,6 +478,9 @@ pub fn start_listener(
                 match action {
                     MacHookAction::OutsideClick => {
                         on_signal(SelectionSignal::OutsideClick);
+                    }
+                    MacHookAction::ScrollOutside => {
+                        on_signal(SelectionSignal::ScrollOutside);
                     }
                     MacHookAction::Escape => {
                         debug_log("escape key -> cancel capture signal");

@@ -36,6 +36,7 @@ import {
   ALL_ACTIONS,
   AppConfig,
   BILIBILI_MODELS,
+  CAPTURE_DEFAULT_ACTIONS,
   CUSTOM_PROMPT_ACTIONS,
   DoubaoStatus,
   DoubaoTransport,
@@ -318,6 +319,9 @@ export function SettingsView() {
   }
 
   if (!config) return null
+  const captureDefault =
+    CAPTURE_DEFAULT_ACTIONS.find((a) => a.id === config.captureDefaultAction) ??
+    CAPTURE_DEFAULT_ACTIONS[0]
 
   return (
     <div className="settings-page">
@@ -843,6 +847,31 @@ export function SettingsView() {
                 placeholder="点击录制（默认 Alt+S）"
                 onChange={(val) => void patchConfig({ ...config, captureShortcut: val })}
               />
+            </div>
+
+            <div className="field-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+              <div>
+                <div className="field-label">截图框选后的默认动作</div>
+                <div className="field-desc">{captureDefault.desc}</div>
+              </div>
+              <div className="action-chips">
+                {CAPTURE_DEFAULT_ACTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`chip ${config.captureDefaultAction === opt.id ? 'active' : ''}`}
+                    onClick={() =>
+                      void patchConfig({
+                        ...config,
+                        captureDefaultAction: opt.id
+                      })
+                    }
+                    title={opt.desc}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="field-row">

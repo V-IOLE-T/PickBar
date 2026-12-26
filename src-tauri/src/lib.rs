@@ -165,6 +165,8 @@ fn update_config(
     let old = state.config.lock().unwrap().clone();
     next.result_width = old.result_width;
     next.result_height = old.result_height;
+    next.capture_default_action =
+        config::normalize_capture_default_action(&next.capture_default_action);
 
     if old.auto_launch != next.auto_launch {
         let action = if next.auto_launch { "enable" } else { "disable" };
@@ -1491,6 +1493,12 @@ pub fn run() {
                                 windows::hide_result(&app_for_sel);
                                 st.doubao.cancel_current_stream();
                             }
+                        }
+                        SelectionSignal::ScrollOutside => {
+                            // Only a real click on another app may dismiss the
+                            // translation result popup; scrolling just hides
+                            // the selection toolbar.
+                            windows::hide_toolbar(&app_for_sel);
                         }
                         SelectionSignal::Escape => {}
                     }

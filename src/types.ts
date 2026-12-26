@@ -1,5 +1,38 @@
 export type BackendKind = 'doubao' | 'bilibili' | 'open_ai_compatible'
 export type DoubaoTransport = 'auto' | 'pure_http_only' | 'on_demand_web_view'
+export type CaptureDefaultAction = 'choose' | 'ocr_translate' | 'ocr_extract' | 'ocr_explain'
+
+export const CAPTURE_DEFAULT_ACTIONS: {
+  id: CaptureDefaultAction
+  label: string
+  desc: string
+  hint: string
+}[] = [
+  {
+    id: 'choose',
+    label: '截完再选',
+    desc: '框选松手后弹出动作条，手动选择识图翻译 / 提取文字 / 解释内容（原样）',
+    hint: ''
+  },
+  {
+    id: 'ocr_translate',
+    label: '直接翻译',
+    desc: '框选松手后立即自动识图翻译，不再弹出动作条',
+    hint: '识图翻译'
+  },
+  {
+    id: 'ocr_extract',
+    label: '直接识图',
+    desc: '框选松手后立即自动提取图中文字（OCR），不再弹出动作条',
+    hint: '提取文字'
+  },
+  {
+    id: 'ocr_explain',
+    label: '直接询问',
+    desc: '框选松手后立即自动解释图片内容，不再弹出动作条',
+    hint: '解释内容'
+  }
+]
 
 export const BILIBILI_MODELS = [
   { id: 'Index-Translate-35B-A3B', label: 'Index-Translate-35B-A3B（预览 · 推荐）' },
@@ -22,6 +55,7 @@ export interface AppConfig {
   theme: 'system' | 'light' | 'dark'
   shortcut: string
   captureShortcut: string
+  captureDefaultAction: CaptureDefaultAction
   inputShortcut: string
   ttsVoice: string
   autoLaunch: boolean

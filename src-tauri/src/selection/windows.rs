@@ -49,6 +49,7 @@ struct CandidateEvent {
 
 static CANDIDATE_TX: OnceCell<mpsc::Sender<CandidateEvent>> = OnceCell::new();
 static OUTSIDE_TX: OnceCell<mpsc::Sender<()>> = OnceCell::new();
+static SCROLL_TX: OnceCell<mpsc::Sender<()>> = OnceCell::new();
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static LAST_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static EVENT_GEN: AtomicU64 = AtomicU64::new(0);
@@ -191,10 +192,20 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                             }
                         }
                     }
-                    WM_RBUTTONDOWN | WM_MOUSEWHEEL => {
+                    WM_RBUTTONDOWN => {
                         if !is_point_in_own_process(x, y) {
                             EVENT_GEN.fetch_add(1, Ordering::SeqCst);
                             if let Some(tx) = OUTSIDE_TX.get() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    WM_MOUSEWHEEL => {
+                        // Scrolling other apps must not dismiss the translation
+                        // result popup; only the floating selection toolbar is hidden.
+                        if !is_point_in_own_process(x, y) {
+                            EVENT_GEN.fetch_add(1, Ordering::SeqCst);
+                            if let Some(tx) = SCROLL_TX.get() {
                                 let _ = tx.send(());
                             }
                         }
@@ -213,7 +224,11 @@ pub fn start_listener(
 ) {
     let (cand_tx, cand_rx) = mpsc::channel::<CandidateEvent>();
     let (out_tx, out_rx) = mpsc::channel::<()>();
-    if CANDIDATE_TX.set(cand_tx).is_err() || OUTSIDE_TX.set(out_tx).is_err() {
+    let (scroll_tx, scroll_rx) = mpsc::channel::<()>();
+    if CANDIDATE_TX.set(cand_tx).is_err()
+        || OUTSIDE_TX.set(out_tx).is_err()
+        || SCROLL_TX.set(scroll_tx).is_err()
+    {
         return;
     }
 
@@ -235,6 +250,18 @@ pub fn start_listener(
             while out_rx.recv().is_ok() {
                 while out_rx.try_recv().is_ok() {}
                 on_outside(SelectionSignal::OutsideClick);
+            }
+        })
+        .ok();
+
+    // Fast thread for scroll-only dismissal (hides toolbar, keeps result popup)
+    let on_scroll = on_signal.clone();
+    thread::Builder::new()
+        .name("pickbar-scroll-dismiss".to_string())
+        .spawn(move || {
+            while scroll_rx.recv().is_ok() {
+                while scroll_rx.try_recv().is_ok() {}
+                on_scroll(SelectionSignal::ScrollOutside);
             }
         })
         .ok();
