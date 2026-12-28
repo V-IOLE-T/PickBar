@@ -1439,7 +1439,7 @@ pub fn run() {
 
             if let Some(toolbar_win) = app.get_webview_window("toolbar") {
                 windows::configure_no_activate_window(&toolbar_win);
-                windows::install_toolbar_drag_monitor(&toolbar_win);
+                windows::install_toolbar_drag_monitor(&handle, &toolbar_win);
             }
 
             if let Some(result_win) = app.get_webview_window("result") {
@@ -1608,9 +1608,11 @@ pub fn run() {
                             if !st.result_pinned.load(Ordering::SeqCst) {
                                 windows::hide_result(&app_for_sel);
                                 st.doubao.cancel_current_stream();
-                            } else {
-                                windows::yield_focus_from_pinned_windows(&app_for_sel);
                             }
+                            // Always relinquish PickBar's keyWindow / NSApp active status when
+                            // clicking or dragging in an external app (pinned OR unpinned), so
+                            // synthetic Cmd+C and manual shortcuts reach the external app.
+                            windows::yield_focus_from_pinned_windows(&app_for_sel);
                         }
                         SelectionSignal::ScrollOutside => {
                             // Only a real click on another app may dismiss the

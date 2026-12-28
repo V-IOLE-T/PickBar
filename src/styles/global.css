@@ -106,11 +106,11 @@ select {
 @keyframes popIn {
   from {
     opacity: 0;
-    transform: translateY(3px) scale(0.97);
+    transform: translateY(2px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
@@ -126,10 +126,11 @@ select {
   cursor: grab;
   user-select: none;
   -webkit-user-select: none;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.1s ease, color 0.1s ease;
 }
 
-.toolbar-grip:hover {
+.toolbar-grip:hover,
+.toolbar-grip.hovered {
   background: var(--surface-subtle);
   color: var(--text);
 }
@@ -152,22 +153,13 @@ select {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.1s ease, color 0.1s ease;
 }
 
-.toolbar-btn:hover {
-  background: var(--surface-subtle);
-  color: var(--accent);
-}
-
-.toolbar-btn.featured {
-  color: var(--accent);
+.toolbar-btn:hover,
+.toolbar-btn.hovered {
   background: var(--accent-soft);
-}
-
-.toolbar-btn.featured:hover {
-  background: var(--accent);
-  color: #ffffff;
+  color: var(--accent);
 }
 
 .toolbar-divider {
@@ -188,9 +180,11 @@ select {
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
 }
 
-.toolbar-close:hover {
+.toolbar-close:hover,
+.toolbar-close.hovered {
   background: var(--surface-subtle);
   color: var(--text);
 }

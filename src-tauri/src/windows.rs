@@ -234,6 +234,7 @@ pub fn position_near_cursor(
             if label == "result" {
                 suppress_programmatic_result_resize(&app_handle, w, h);
             }
+            set_macos_window_frame_sync(&win, x, y, w, h);
             let _ = win.set_position(LogicalPosition::new(x, y));
             let _ = win.set_size(LogicalSize::new(w, h));
 
@@ -242,6 +243,10 @@ pub fn position_near_cursor(
                 let _ = win.set_focus();
             } else {
                 show_without_stealing_focus(&win, 0, 0, 0, 0);
+            }
+            if label == "toolbar" {
+                TOOLBAR_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
+                emit_current_toolbar_cursor(&app_handle, &win);
             }
             if label == "result" {
                 suppress_programmatic_result_resize(&app_handle, w, h);
@@ -357,6 +362,7 @@ pub fn configure_no_activate_window(win: &WebviewWindow) {
                 // requiring makeKeyAndOrderFront:.
                 let _: () = objc2::msg_send![obj, setLevel: 25isize];
                 let _: () = objc2::msg_send![obj, setHidesOnDeactivate: false];
+                let _: () = objc2::msg_send![obj, setAcceptsMouseMovedEvents: true];
                 // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6)
                 let behavior: usize = objc2::msg_send![obj, collectionBehavior];
                 let updated = behavior | (1usize << 0) | (1usize << 4) | (1usize << 6);
@@ -436,7 +442,117 @@ pub fn set_toolbar_drag_region(x: f64, y: f64, width: f64, height: f64) {
 /// to AppKit's native drag loop in one step. Clicks outside the grip are
 /// passed through untouched so toolbar buttons keep working normally.
 #[cfg(target_os = "macos")]
-pub fn install_toolbar_drag_monitor(win: &WebviewWindow) {
+static TOOLBAR_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+static TOOLBAR_WATCH_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+static TOOLBAR_LAST_CURSOR: std::sync::Mutex<(f64, f64)> = std::sync::Mutex::new((-999.0, -999.0));
+
+#[cfg(target_os = "macos")]
+fn set_macos_window_frame_sync(win: &WebviewWindow, x: f64, y: f64, w: f64, h: f64) {
+    use core_graphics::display::CGDisplay;
+    use objc2::runtime::AnyObject;
+
+    let main_h = CGDisplay::main().bounds().size.height;
+    let cocoa_y = main_h - y - h;
+    if let Ok(ns_window) = win.ns_window() {
+        unsafe {
+            let obj = ns_window as *mut AnyObject;
+            if !obj.is_null() {
+                let rect = NsRect {
+                    origin: NsPoint { x, y: cocoa_y },
+                    size: NsSize {
+                        width: w,
+                        height: h,
+                    },
+                };
+                let _: () = objc2::msg_send![obj, setFrame: rect, display: true];
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn emit_toolbar_cursor_from_window_ptr(app: &AppHandle, window_ptr: usize, force: bool) {
+    use objc2::runtime::AnyObject;
+
+    unsafe {
+        let target = window_ptr as *mut AnyObject;
+        if target.is_null() {
+            return;
+        }
+        let visible: bool = objc2::msg_send![target, isVisible];
+        if !visible {
+            return;
+        }
+        let mouse: NsPoint = objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
+        let frame: NsRect = objc2::msg_send![target, frame];
+        let inside = mouse.x >= frame.origin.x
+            && mouse.x <= frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y <= frame.origin.y + frame.size.height;
+        let (vx, vy) = if inside {
+            (
+                mouse.x - frame.origin.x,
+                (frame.origin.y + frame.size.height) - mouse.y,
+            )
+        } else {
+            (-1.0, -1.0)
+        };
+
+        if let Ok(mut last) = TOOLBAR_LAST_CURSOR.lock() {
+            if !force && (vx - last.0).abs() < 1.0 && (vy - last.1).abs() < 1.0 {
+                return;
+            }
+            *last = (vx, vy);
+        }
+        let _ = app.emit(
+            "toolbar:cursor",
+            serde_json::json!({ "x": vx, "y": vy }),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn emit_current_toolbar_cursor(app: &AppHandle, win: &WebviewWindow) {
+    if let Ok(ns_window) = win.ns_window() {
+        let window_ptr = ns_window as usize;
+        emit_toolbar_cursor_from_window_ptr(app, window_ptr, true);
+        let gen = TOOLBAR_WATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let app_watch = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(28));
+            loop {
+                interval.tick().await;
+                if !TOOLBAR_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
+                    || TOOLBAR_WATCH_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen
+                {
+                    break;
+                }
+                let app_main = app_watch.clone();
+                let _ = app_watch.run_on_main_thread(move || {
+                    if TOOLBAR_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
+                        emit_toolbar_cursor_from_window_ptr(&app_main, window_ptr, false);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Native macOS mouse interaction monitor for the non-activating floating `toolbar`:
+/// 1. Synchronously starts native window dragging when pressing the `⋮⋮` grip.
+/// 2. Dispatches first-click button presses (`toolbar:native-click`) directly from
+///    `NSEventTypeLeftMouseDown` so `WKWebView`'s internal `WKFlippedView` never
+///    swallows the first click on an inactive (`orderFrontRegardless`) window.
+/// 3. Streams live cursor coordinates (`toolbar:cursor`) while `TOOLBAR_VISIBLE` is
+///    true so hovered buttons highlight smoothly without stealing focus from external apps.
+#[cfg(target_os = "macos")]
+pub fn install_toolbar_drag_monitor(app: &AppHandle, win: &WebviewWindow) {
     use block2::RcBlock;
     use objc2::runtime::AnyObject;
 
@@ -444,8 +560,9 @@ pub fn install_toolbar_drag_monitor(win: &WebviewWindow) {
         return;
     };
     let window_ptr = ns_window as usize;
+    let app_click = app.clone();
 
-    let handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+    let down_handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
         unsafe {
             if event.is_null() {
                 return event;
@@ -459,51 +576,73 @@ pub fn install_toolbar_drag_monitor(win: &WebviewWindow) {
             if !visible {
                 return event;
             }
-            let Some([gx, gy, gw, gh]) = TOOLBAR_DRAG_REGION.lock().ok().and_then(|g| *g) else {
-                return event;
-            };
             let loc: NsPoint = objc2::msg_send![event, locationInWindow];
             let frame: NsRect = objc2::msg_send![target, frame];
-            // AppKit window coordinates are bottom-left based; the webview
-            // reports its grip rect with a top-left origin.
             let x = loc.x;
             let y = frame.size.height - loc.y;
-            let pad = 2.0;
-            if x < gx - pad || x > gx + gw + pad || y < gy - pad || y > gy + gh + pad {
-                return event;
+
+            if let Some([gx, gy, gw, gh]) = TOOLBAR_DRAG_REGION.lock().ok().and_then(|g| *g) {
+                let pad = 2.0;
+                if x >= gx - pad && x <= gx + gw + pad && y >= gy - pad && y <= gy + gh + pad {
+                    let _: () = objc2::msg_send![target, performWindowDragWithEvent: event];
+                    return std::ptr::null_mut();
+                }
             }
 
-            // Mirror what AppKit does for a click on a background window's
-            // titlebar: activate the app, make the clicked window key, then
-            // run the native drag loop with this exact mouse-down event.
-            let ns_app: *mut AnyObject =
-                objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
-            let active: bool = objc2::msg_send![ns_app, isActive];
-            if !active {
-                let _: () = objc2::msg_send![ns_app, activateIgnoringOtherApps: true];
-            }
-            let _: () = objc2::msg_send![target, makeKeyWindow];
-            let _: () = objc2::msg_send![target, performWindowDragWithEvent: event];
+            // Dispatch button hit directly at the exact logical click coordinates `(x, y)`
+            // without letting WKFlippedView consume the first click for window activation.
+            let _ = app_click.emit(
+                "toolbar:native-click",
+                serde_json::json!({ "x": x, "y": y }),
+            );
             std::ptr::null_mut()
         }
     });
 
+    let app_global_move = app.clone();
+    let global_move_handler = RcBlock::new(move |_event: *mut AnyObject| {
+        if !TOOLBAR_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        emit_toolbar_cursor_from_window_ptr(&app_global_move, window_ptr, false);
+    });
+
+    let app_local_move = app.clone();
+    let local_move_handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+        if TOOLBAR_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
+            emit_toolbar_cursor_from_window_ptr(&app_local_move, window_ptr, false);
+        }
+        event
+    });
+
     unsafe {
-        // NSEventMaskLeftMouseDown == 1 << NSEventTypeLeftMouseDown (1)
-        let mask: u64 = 1 << 1;
-        let _monitor: *mut AnyObject = objc2::msg_send![
+        // NSEventMaskLeftMouseDown == 1 << 1
+        let down_mask: u64 = 1u64 << 1;
+        let _m1: *mut AnyObject = objc2::msg_send![
             objc2::class!(NSEvent),
-            addLocalMonitorForEventsMatchingMask: mask,
-            handler: &*handler
+            addLocalMonitorForEventsMatchingMask: down_mask,
+            handler: &*down_handler
         ];
-        // The monitor is owned by AppKit for the lifetime of the process;
-        // keep the block alive as well.
-        std::mem::forget(handler);
+        // MouseMoved (1 << 5) | LeftMouseDragged (1 << 6)
+        let move_mask: u64 = (1u64 << 5) | (1u64 << 6);
+        let _m2: *mut AnyObject = objc2::msg_send![
+            objc2::class!(NSEvent),
+            addGlobalMonitorForEventsMatchingMask: move_mask,
+            handler: &*global_move_handler
+        ];
+        let _m3: *mut AnyObject = objc2::msg_send![
+            objc2::class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: move_mask,
+            handler: &*local_move_handler
+        ];
+        std::mem::forget(down_handler);
+        std::mem::forget(global_move_handler);
+        std::mem::forget(local_move_handler);
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn install_toolbar_drag_monitor(_win: &WebviewWindow) {}
+pub fn install_toolbar_drag_monitor(_app: &AppHandle, _win: &WebviewWindow) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_toolbar_drag_region(_x: f64, _y: f64, _width: f64, _height: f64) {}
@@ -880,6 +1019,7 @@ pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
     let _ = app.emit("result:blur-inputs", ());
     #[cfg(target_os = "macos")]
     {
+        let target_pid = crate::selection::external_pid_at_last_outside_click();
         let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || unsafe {
             use objc2::runtime::AnyObject;
@@ -899,6 +1039,31 @@ pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
             if !ns_app.is_null() {
                 let active: bool = objc2::msg_send![ns_app, isActive];
                 if active {
+                    if let Some(pid) = target_pid {
+                        if pid > 0 && pid != (std::process::id() as i32) {
+                            let target_app: *mut AnyObject = objc2::msg_send![
+                                objc2::class!(NSRunningApplication),
+                                runningApplicationWithProcessIdentifier: pid
+                            ];
+                            if !target_app.is_null() {
+                                let can_yield: bool = objc2::msg_send![
+                                    ns_app,
+                                    respondsToSelector: objc2::sel!(yieldActivationToApplication:)
+                                ];
+                                if can_yield {
+                                    let _: () = objc2::msg_send![
+                                        ns_app,
+                                        yieldActivationToApplication: target_app
+                                    ];
+                                }
+                                // NSApplicationActivateIgnoringOtherApps == 1 << 1 (2usize)
+                                let _: bool = objc2::msg_send![
+                                    target_app,
+                                    activateWithOptions: 2usize
+                                ];
+                            }
+                        }
+                    }
                     let _: () = objc2::msg_send![ns_app, deactivate];
                 }
             }
@@ -907,6 +1072,15 @@ pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
 }
 
 pub fn hide_toolbar(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        TOOLBAR_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut last) = TOOLBAR_LAST_CURSOR.lock() {
+            *last = (-999.0, -999.0);
+        }
+    }
+    let _ = app.emit("toolbar:cursor", serde_json::json!({ "x": -1.0, "y": -1.0 }));
+
     // Immediate async Win32 hide so outside clicks never wait behind main-thread queue
     #[cfg(target_os = "windows")]
     if let Some(win) = app.get_webview_window("toolbar") {

@@ -160,6 +160,17 @@ pub fn is_system_tcc_dialog_visible() -> bool {
     }
 }
 
+pub fn external_pid_at_last_outside_click() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::external_pid_at_last_outside_click()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 pub fn present_macos_permission_alert(
     app: &tauri::AppHandle,
     title: &str,

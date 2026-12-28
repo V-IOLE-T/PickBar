@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::io::Write;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,7 +45,9 @@ struct CGRect {
 }
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -75,18 +77,36 @@ const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+const K_CF_NUMBER_FLOAT64_TYPE: i32 = 6;
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
 const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 
 /// Safety budget for multi-UTI NSPasteboard snapshotting (matches Windows 32 MB guard).
 const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_POISONED_AX_ENTRIES: usize = 16;
+const MAX_ACTIVATED_AX_PIDS: usize = 32;
+const MAX_AX_CONTAINER_VALUE_BYTES: usize = 1_048_576;
 
 static TAP_RUNLOOP: AtomicUsize = AtomicUsize::new(0);
 static STOP_TAP: AtomicBool = AtomicBool::new(false);
 static PERMISSION_ALERT_OPEN: AtomicBool = AtomicBool::new(false);
 static EVENT_GEN: AtomicU64 = AtomicU64::new(0);
 static USER_MANUAL_COPY_GEN: AtomicU64 = AtomicU64::new(0);
+static USER_CMD_C_GEN: AtomicU64 = AtomicU64::new(0);
+static USER_CTRL_C_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_OUTSIDE_CLICK_PID: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_SELECTION_LIVE: AtomicBool = AtomicBool::new(false);
+static SELECTION_DONE_PB_COUNT: AtomicIsize = AtomicIsize::new(-1);
+static ACTIVATED_AX_PIDS: Mutex<VecDeque<i32>> = Mutex::new(VecDeque::new());
+
+#[derive(Clone, Debug)]
+struct ActiveMouseSelection {
+    text: String,
+    app_name: String,
+    captured_at: Instant,
+}
+
+static ACTIVE_MOUSE_SELECTION: Mutex<Option<ActiveMouseSelection>> = Mutex::new(None);
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -94,6 +114,13 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> i32;
     fn AXUIElementCopyElementAtPosition(
         application: AXUIElementRef,
         x: f32,
@@ -148,6 +175,7 @@ extern "C" {
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
         virtual_key: u16,
@@ -220,12 +248,18 @@ enum MacHookAction {
         down_x: i32,
         down_y: i32,
         gen_id: u64,
+        cmd_c_gen_at_up: u64,
+        ctrl_c_gen_at_up: u64,
     },
     OutsideClick,
     /// Wheel / trackpad scroll outside PickBar (dismisses toolbar only).
     ScrollOutside,
     /// Escape key pressed while the OCR overlay may be active.
     Escape,
+    /// Physical Cmd+C or Ctrl+C pressed by the user.
+    ManualCopy {
+        is_ctrl_only: bool,
+    },
 }
 
 struct TapContext {
@@ -453,23 +487,40 @@ fn make_cf_string_from_str(s: &str) -> CFStringRef {
     }
 }
 
-/// Inspect topmost visible on-screen window under `(x, y)` to check whether it belongs to PickBar.
-fn is_point_in_own_process(x: f64, y: f64) -> bool {
+pub fn external_pid_at_last_outside_click() -> Option<i32> {
+    let pid = LAST_OUTSIDE_CLICK_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// Inspect visible on-screen windows under `(x, y)` to check whether the click lands on PickBar
+/// and identify the topmost normal-layer (`layer == 0`) external process PID under `(x, y)`.
+///
+/// Important: third-party macOS utilities (notch HUDs, cursor/keyboard overlays, screen dimmers)
+/// frequently keep full-screen or floating windows above `NSStatusWindowLevel` (`layer > 0`).
+/// Stopping (`break`) on a foreign `layer > 0` overlay previously misclassified clicks on
+/// PickBar's floating `toolbar` as `OutsideClick`, hiding the toolbar right under the cursor.
+fn inspect_point_window_owner(x: f64, y: f64) -> (bool, Option<i32>) {
     unsafe {
         let arr = CGWindowListCopyWindowInfo(
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
             0,
         );
         if arr.is_null() {
-            return false;
+            return (false, None);
         }
         let k_pid = make_cf_string(b"kCGWindowOwnerPID\0");
         let k_bounds = make_cf_string(b"kCGWindowBounds\0");
         let k_alpha = make_cf_string(b"kCGWindowAlpha\0");
+        let k_layer = make_cf_string(b"kCGWindowLayer\0");
         let own_pid = std::process::id() as i32;
 
         let count = CFArrayGetCount(arr);
         let mut hit_own = false;
+        let mut external_pid: Option<i32> = None;
         for i in 0..count {
             let dict = CFArrayGetValueAtIndex(arr, i) as CFDictionaryRef;
             if dict.is_null() {
@@ -486,39 +537,67 @@ fn is_point_in_own_process(x: f64, y: f64) -> bool {
             if rect.size.width <= 1.0 || rect.size.height <= 1.0 {
                 continue;
             }
-            // Skip invisible overlays
             let alpha_val = CFDictionaryGetValue(dict, k_alpha as *const c_void) as CFNumberRef;
             if !alpha_val.is_null() {
-                let mut alpha_i: i32 = 1;
+                let mut alpha_f: f64 = 1.0;
                 if CFNumberGetValue(
                     alpha_val,
-                    K_CF_NUMBER_SINT32_TYPE,
-                    &mut alpha_i as *mut i32 as *mut c_void,
-                ) && alpha_i == 0
+                    K_CF_NUMBER_FLOAT64_TYPE,
+                    &mut alpha_f as *mut f64 as *mut c_void,
+                ) && alpha_f <= 0.01
                 {
                     continue;
                 }
             }
-            let inside = x >= rect.origin.x
-                && x <= rect.origin.x + rect.size.width
-                && y >= rect.origin.y
-                && y <= rect.origin.y + rect.size.height;
-            if inside {
-                let pid_val = CFDictionaryGetValue(dict, k_pid as *const c_void) as CFNumberRef;
-                if !pid_val.is_null() {
-                    let mut pid: i32 = 0;
-                    if CFNumberGetValue(
-                        pid_val,
-                        K_CF_NUMBER_SINT32_TYPE,
-                        &mut pid as *mut i32 as *mut c_void,
-                    ) {
-                        hit_own = pid == own_pid;
-                    }
+
+            let mut pid: i32 = 0;
+            let pid_val = CFDictionaryGetValue(dict, k_pid as *const c_void) as CFNumberRef;
+            if !pid_val.is_null() {
+                let _ = CFNumberGetValue(
+                    pid_val,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    &mut pid as *mut i32 as *mut c_void,
+                );
+            }
+
+            let pad = if pid == own_pid { 2.0 } else { 0.0 };
+            let inside = x >= rect.origin.x - pad
+                && x <= rect.origin.x + rect.size.width + pad
+                && y >= rect.origin.y - pad
+                && y <= rect.origin.y + rect.size.height + pad;
+            if !inside {
+                continue;
+            }
+
+            if pid == own_pid {
+                hit_own = true;
+                break;
+            }
+
+            let mut layer: i32 = 0;
+            let layer_val = CFDictionaryGetValue(dict, k_layer as *const c_void) as CFNumberRef;
+            if !layer_val.is_null() {
+                let _ = CFNumberGetValue(
+                    layer_val,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    &mut layer as *mut i32 as *mut c_void,
+                );
+            }
+            // Only a normal-level (`layer == 0`) foreground app window can occlude
+            // PickBar's normal-level Settings window; floating overlays (`layer != 0`)
+            // from third-party utilities must not shadow PickBar's floating toolbar/result.
+            if layer == 0 {
+                hit_own = false;
+                if pid > 0 {
+                    external_pid = Some(pid);
                 }
                 break;
             }
         }
 
+        if !k_layer.is_null() {
+            CFRelease(k_layer);
+        }
         if !k_pid.is_null() {
             CFRelease(k_pid);
         }
@@ -529,8 +608,12 @@ fn is_point_in_own_process(x: f64, y: f64) -> bool {
             CFRelease(k_alpha);
         }
         CFRelease(arr);
-        hit_own
+        (hit_own, external_pid)
     }
+}
+
+fn is_point_in_own_process(x: f64, y: f64) -> bool {
+    inspect_point_window_owner(x, y).0
 }
 
 extern "C" fn event_tap_callback(
@@ -561,11 +644,13 @@ extern "C" fn event_tap_callback(
 
     match event_type {
         K_CG_EVENT_LEFT_MOUSE_DOWN => {
-            let in_self = is_point_in_own_process(loc.x, loc.y);
+            let (in_self, ext_pid) = inspect_point_window_owner(loc.x, loc.y);
             ctx.down_in_self = in_self;
             ctx.down_pos = Some((loc.x, loc.y));
             ctx.down_time = Some(Instant::now());
             if !in_self {
+                ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
+                LAST_OUTSIDE_CLICK_PID.store(ext_pid.unwrap_or(0), Ordering::SeqCst);
                 EVENT_GEN.fetch_add(1, Ordering::SeqCst);
                 let _ = ctx.tx.send(MacHookAction::OutsideClick);
             }
@@ -605,6 +690,8 @@ extern "C" fn event_tap_callback(
                     .map(|(dx, dy)| (dx.round() as i32, dy.round() as i32))
                     .unwrap_or((loc.x.round() as i32, loc.y.round() as i32));
                 let gen_id = EVENT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                let cmd_c_gen_at_up = USER_CMD_C_GEN.load(Ordering::SeqCst);
+                let ctrl_c_gen_at_up = USER_CTRL_C_GEN.load(Ordering::SeqCst);
                 debug_log("mouse candidate -> worker");
                 let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
                     x: loc.x.round() as i32,
@@ -612,11 +699,16 @@ extern "C" fn event_tap_callback(
                     down_x,
                     down_y,
                     gen_id,
+                    cmd_c_gen_at_up,
+                    ctrl_c_gen_at_up,
                 });
             }
         }
         K_CG_EVENT_RIGHT_MOUSE_DOWN => {
-            if !is_point_in_own_process(loc.x, loc.y) {
+            let (in_self, ext_pid) = inspect_point_window_owner(loc.x, loc.y);
+            if !in_self {
+                ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
+                LAST_OUTSIDE_CLICK_PID.store(ext_pid.unwrap_or(0), Ordering::SeqCst);
                 EVENT_GEN.fetch_add(1, Ordering::SeqCst);
                 let _ = ctx.tx.send(MacHookAction::OutsideClick);
             }
@@ -629,10 +721,6 @@ extern "C" fn event_tap_callback(
                 let _ = ctx.tx.send(MacHookAction::ScrollOutside);
             }
         }
-        // Carbon's RegisterEventHotKey does not reliably deliver modifier-less
-        // hotkeys (Escape) through the global-shortcut plugin. We already have a
-        // listen-only HID event tap, so detect Escape here and let the app cancel
-        // the capture overlay. No-op when nothing is being captured.
         K_CG_EVENT_KEY_DOWN => {
             let user_data =
                 unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
@@ -640,14 +728,32 @@ extern "C" fn event_tap_callback(
                 let keycode =
                     unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
                 if keycode == K_VK_ESCAPE {
+                    ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                     let _ = ctx.tx.send(MacHookAction::Escape);
                 } else if keycode == K_VK_ANSI_C {
                     let flags = unsafe { CGEventGetFlags(event) };
-                    if (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) != 0
-                    {
+                    let has_cmd_or_ctrl =
+                        (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL))
+                            != 0;
+                    let has_shift_or_alt =
+                        (flags & (K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_ALTERNATE))
+                            != 0;
+                    if has_cmd_or_ctrl && !has_shift_or_alt {
                         USER_MANUAL_COPY_GEN.fetch_add(1, Ordering::SeqCst);
-                        EVENT_GEN.fetch_add(1, Ordering::SeqCst);
+                        let is_ctrl_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) == 0;
+                        if is_ctrl_only {
+                            USER_CTRL_C_GEN.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            USER_CMD_C_GEN.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let _ = ctx.tx.send(MacHookAction::ManualCopy { is_ctrl_only });
+                    } else {
+                        ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                     }
+                } else if !matches!(keycode, 54..=63) {
+                    // Any non-modifier keystroke (Cmd+A, arrows, typing) invalidates the
+                    // mouse selection so subsequent copies are never overwritten.
+                    ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -670,7 +776,11 @@ pub fn start_listener(
     ));
 
     // Thread 1: CGEventTap loop (polls automatically until Accessibility is granted,
-    // so toggling permission ON in System Settings takes effect immediately without restart)
+    // so toggling permission ON in System Settings takes effect immediately without restart).
+    // Uses `K_CG_EVENT_TAP_OPTION_DEFAULT` (0) first because `ListenOnly` (1) requires
+    // separate `Input Monitoring` permission for `K_CG_EVENT_KEY_DOWN`, whereas `Default`
+    // works directly under `Accessibility` (`AXIsProcessTrusted()`) so Cmd+C / Ctrl+C
+    // detection is always active.
     thread::Builder::new()
         .name("pickbar-macos-tap".to_string())
         .spawn(move || unsafe {
@@ -692,23 +802,23 @@ pub fn start_listener(
             let mut tap: CFMachPortRef = ptr::null();
             let mut logged_wait = false;
             while !STOP_TAP.load(Ordering::SeqCst) {
-                tap = CGEventTapCreate(
-                    K_CG_HID_EVENT_TAP,
-                    K_CG_HEAD_INSERT_EVENT_TAP,
-                    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                    mask,
-                    event_tap_callback,
-                    ctx as *mut c_void,
-                );
-                if tap.is_null() {
+                for &(opts, ev_mask) in &[
+                    (K_CG_EVENT_TAP_OPTION_DEFAULT, mask),
+                    (K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, mask),
+                    (K_CG_EVENT_TAP_OPTION_DEFAULT, mouse_mask),
+                    (K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, mouse_mask),
+                ] {
                     tap = CGEventTapCreate(
                         K_CG_HID_EVENT_TAP,
                         K_CG_HEAD_INSERT_EVENT_TAP,
-                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                        mouse_mask,
+                        opts,
+                        ev_mask,
                         event_tap_callback,
                         ctx as *mut c_void,
                     );
+                    if !tap.is_null() {
+                        break;
+                    }
                 }
                 if !tap.is_null() {
                     break;
@@ -752,14 +862,19 @@ pub fn start_listener(
             while let Ok(action) = rx.recv() {
                 match action {
                     MacHookAction::OutsideClick => {
+                        ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                         on_signal(SelectionSignal::OutsideClick);
                     }
                     MacHookAction::ScrollOutside => {
                         on_signal(SelectionSignal::ScrollOutside);
                     }
                     MacHookAction::Escape => {
+                        ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                         debug_log("escape key -> cancel capture signal");
                         on_signal(SelectionSignal::Escape);
+                    }
+                    MacHookAction::ManualCopy { is_ctrl_only } => {
+                        heal_manual_copy_if_needed(is_ctrl_only);
                     }
                     MacHookAction::SelectionCandidate {
                         x,
@@ -767,6 +882,8 @@ pub fn start_listener(
                         down_x,
                         down_y,
                         gen_id,
+                        cmd_c_gen_at_up,
+                        ctrl_c_gen_at_up,
                     } => {
                         if !control.enabled.load(Ordering::SeqCst) {
                             debug_log("candidate skipped: selection disabled");
@@ -776,7 +893,8 @@ pub fn start_listener(
                             debug_log("candidate skipped: missing Accessibility permission");
                             continue;
                         }
-                        thread::sleep(Duration::from_millis(55));
+                        let pb_before_candidate = read_current_pasteboard_change_count();
+                        thread::sleep(Duration::from_millis(45));
                         if EVENT_GEN.load(Ordering::SeqCst) != gen_id {
                             debug_log("candidate aborted: superseded by newer input");
                             continue;
@@ -786,7 +904,11 @@ pub fn start_listener(
                             debug_log(&format!("candidate skipped: excluded app `{}`", app_name));
                             continue;
                         }
-                        let selected = read_selected_text_macos(Some(((down_x, down_y), (x, y))));
+                        let selected = read_selected_text_macos(
+                            Some(((down_x, down_y), (x, y))),
+                            cmd_c_gen_at_up,
+                            ctrl_c_gen_at_up,
+                        );
                         if EVENT_GEN.load(Ordering::SeqCst) != gen_id {
                             debug_log("candidate result dropped: superseded during capture");
                             continue;
@@ -798,6 +920,27 @@ pub fn start_listener(
                         ));
                         if let Some((text, editable)) = selected {
                             if let Some(clean) = normalize_selected_text(&text) {
+                                // If the user already pressed Ctrl+C or Cmd+C right after
+                                // `mouseUp` while `SelectionCandidate` was completing, ensure
+                                // NSPasteboard immediately holds `clean` (not a hijacked formula
+                                // or an empty Ctrl+C no-op).
+                                sync_pasteboard_if_manual_copy_occurred_since_up(
+                                    &clean,
+                                    &app_name,
+                                    pb_before_candidate,
+                                    cmd_c_gen_at_up,
+                                    ctrl_c_gen_at_up,
+                                );
+                                SELECTION_DONE_PB_COUNT
+                                    .store(read_current_pasteboard_change_count(), Ordering::SeqCst);
+                                if let Ok(mut slot) = ACTIVE_MOUSE_SELECTION.lock() {
+                                    *slot = Some(ActiveMouseSelection {
+                                        text: clean.clone(),
+                                        app_name: app_name.clone(),
+                                        captured_at: Instant::now(),
+                                    });
+                                }
+                                ACTIVE_SELECTION_LIVE.store(true, Ordering::SeqCst);
                                 debug_log("emit Selected signal");
                                 on_signal(SelectionSignal::Selected(SelectionPayload {
                                     text: clean,
@@ -855,7 +998,9 @@ pub fn capture_selection_now() -> Option<SelectionPayload> {
     let app_name = read_focused_app_name().unwrap_or_default();
     let cx = loc.x.round() as i32;
     let cy = loc.y.round() as i32;
-    let (text, editable) = read_selected_text_macos(None)?;
+    let cmd_c_gen = USER_CMD_C_GEN.load(Ordering::SeqCst);
+    let ctrl_c_gen = USER_CTRL_C_GEN.load(Ordering::SeqCst);
+    let (text, editable) = read_selected_text_macos(None, cmd_c_gen, ctrl_c_gen)?;
     let clean = normalize_selected_text(&text)?;
     Some(SelectionPayload {
         text: clean,
@@ -893,13 +1038,60 @@ fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
     }
 }
 
+/// Enable `AXManualAccessibility = kCFBooleanTrue` once per external app PID so
+/// Electron / Chromium editors (`agentero`, Obsidian, VS Code, Cursor) expose their
+/// full `AXWebArea` DOM tree and `AXSelectedTextMarkerRange` without activating VoiceOver.
+/// Returns `true` when `pid` was newly activated on this call.
+unsafe fn ensure_ax_manual_accessibility_on_app(app_element: AXUIElementRef, pid: i32) -> bool {
+    if app_element.is_null() || pid <= 0 || pid == (std::process::id() as i32) {
+        return false;
+    }
+    let already_seen = ACTIVATED_AX_PIDS
+        .lock()
+        .map(|mut q| {
+            if q.contains(&pid) {
+                true
+            } else {
+                if q.len() >= MAX_ACTIVATED_AX_PIDS {
+                    q.pop_front();
+                }
+                q.push_back(pid);
+                false
+            }
+        })
+        .unwrap_or(true);
+    if already_seen {
+        return false;
+    }
+    let attr_manual = make_cf_string(b"AXManualAccessibility\0");
+    if !attr_manual.is_null() {
+        let _ = AXUIElementSetAttributeValue(app_element, attr_manual, kCFBooleanTrue);
+        CFRelease(attr_manual);
+    }
+    true
+}
+
 fn read_focused_app_name() -> Option<String> {
     unsafe {
         if !AXIsProcessTrusted() {
             return None;
         }
+        let mut newly_activated = false;
+        if let Some(ext_pid) = external_pid_at_last_outside_click() {
+            let ext_app = AXUIElementCreateApplication(ext_pid);
+            if !ext_app.is_null() {
+                if ensure_ax_manual_accessibility_on_app(ext_app, ext_pid) {
+                    newly_activated = true;
+                }
+                CFRelease(ext_app);
+            }
+        }
+
         let sys = AXUIElementCreateSystemWide();
         if sys.is_null() {
+            if newly_activated {
+                thread::sleep(Duration::from_millis(35));
+            }
             return None;
         }
         let attr_app = make_cf_string(b"AXFocusedApplication\0");
@@ -908,13 +1100,27 @@ fn read_focused_app_name() -> Option<String> {
         CFRelease(attr_app);
         CFRelease(sys);
         if err1 != 0 || focused_app.is_null() {
+            if newly_activated {
+                thread::sleep(Duration::from_millis(35));
+            }
             return None;
+        }
+        let mut focused_pid: i32 = 0;
+        if AXUIElementGetPid(focused_app, &mut focused_pid) == 0 && focused_pid > 0 {
+            if ensure_ax_manual_accessibility_on_app(focused_app, focused_pid) {
+                newly_activated = true;
+            }
         }
         let attr_title = make_cf_string(b"AXTitle\0");
         let mut title_val: CFTypeRef = ptr::null();
         let err2 = AXUIElementCopyAttributeValue(focused_app, attr_title, &mut title_val);
         CFRelease(attr_title);
         CFRelease(focused_app);
+        if newly_activated {
+            // Give Chromium/Electron one frame to populate its `AXWebArea` tree on
+            // the very first drag after PickBar attaches to this PID.
+            thread::sleep(Duration::from_millis(35));
+        }
         if err2 != 0 || title_val.is_null() {
             return None;
         }
@@ -927,15 +1133,32 @@ fn read_focused_app_name() -> Option<String> {
 #[derive(Clone, Debug)]
 struct AxSelection {
     text: String,
+    raw_text: String,
     editable: bool,
+    role: String,
+    from_marker_range: bool,
+    leaf_verified: bool,
+    container_value: Option<String>,
     /// Screen rect (AX top-left coordinates) of the selected range, queried via
-    /// Cocoa `AXBoundsForRange` or WebKit/Chromium `AXBoundsForTextMarkerRange`.
+    /// `AXBoundsForTextMarkerRange` (preferred) or Cocoa `AXBoundsForRange`.
     bounds: Option<CGRect>,
     /// Screen rect (`AXPosition` + `AXSize`) of the AX element itself, when valid.
     element_frame: Option<CGRect>,
     /// True when the AX element reports a collapsed (<2x2 pt) frame, typical of
     /// hidden IME / CodeMirror / KaTeX math backing `<textarea>` focus traps.
     element_collapsed: bool,
+}
+
+/// Strip invisible embedded-widget / ProseMirror cursor-guard characters (`U+FFFC`
+/// Object Replacement Character and `U+FEFF` Zero-Width No-Break Space) that Blink
+/// and ProseMirror insert around KaTeX math blocks.
+fn clean_ax_extracted_text(s: &str) -> String {
+    if !s.contains('\u{fffc}') && !s.contains('\u{feff}') {
+        return s.to_string();
+    }
+    s.chars()
+        .filter(|&c| c != '\u{fffc}' && c != '\u{feff}')
+        .collect()
 }
 
 unsafe fn read_ax_bool_attr(element: AXUIElementRef, attr_cstr: &[u8]) -> Option<bool> {
@@ -955,28 +1178,29 @@ unsafe fn read_ax_bool_attr(element: AXUIElementRef, attr_cstr: &[u8]) -> Option
     out
 }
 
-unsafe fn read_ax_role_editable(element: AXUIElementRef) -> bool {
-    let mut editable = false;
-    let attr_role = make_cf_string(b"AXRole\0");
-    let mut role_val: CFTypeRef = ptr::null();
-    if AXUIElementCopyAttributeValue(element, attr_role, &mut role_val) == 0 && !role_val.is_null()
-    {
-        if let Some(role) = cf_string_to_rust(role_val) {
-            if matches!(
-                role.as_str(),
-                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-            ) {
-                editable = true;
-            }
-        }
-        CFRelease(role_val);
+unsafe fn read_ax_string_attr(element: AXUIElementRef, attr_cstr: &[u8]) -> Option<String> {
+    let attr = make_cf_string(attr_cstr);
+    let mut val: CFTypeRef = ptr::null();
+    let err = AXUIElementCopyAttributeValue(element, attr, &mut val);
+    CFRelease(attr);
+    if err != 0 || val.is_null() {
+        return None;
     }
-    CFRelease(attr_role);
+    let out = cf_string_to_rust(val);
+    CFRelease(val);
+    out
+}
 
+unsafe fn read_ax_role_and_editable(element: AXUIElementRef) -> (String, bool) {
+    let role = read_ax_string_attr(element, b"AXRole\0").unwrap_or_default();
+    let mut editable = matches!(
+        role.as_str(),
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    );
     if let Some(explicit_editable) = read_ax_bool_attr(element, b"AXEditable\0") {
         editable = explicit_editable;
     }
-    editable
+    (role, editable)
 }
 
 unsafe fn read_ax_element_geometry(element: AXUIElementRef) -> (Option<CGRect>, bool) {
@@ -1032,10 +1256,48 @@ unsafe fn read_ax_element_geometry(element: AXUIElementRef) -> (Option<CGRect>, 
 }
 
 unsafe fn read_ax_selection_bounds(element: AXUIElementRef) -> Option<CGRect> {
-    // 1. Standard Cocoa path: AXSelectedTextRange (CFRange) -> AXBoundsForRange
+    let mut bounds: Option<CGRect> = None;
+
+    // 1. WebKit / Chromium / Electron DOM marker path FIRST:
+    //    `AXSelectedTextMarkerRange` -> `AXBoundsForTextMarkerRange` uses direct
+    //    leaf `(node_id, offset)` markers without Blink `CFRange` UTF-16 offset drift.
+    let attr_marker_range = make_cf_string(b"AXSelectedTextMarkerRange\0");
+    let mut marker_range_val: CFTypeRef = ptr::null();
+    if AXUIElementCopyAttributeValue(element, attr_marker_range, &mut marker_range_val) == 0
+        && !marker_range_val.is_null()
+    {
+        let attr_marker_bounds = make_cf_string(b"AXBoundsForTextMarkerRange\0");
+        let mut bounds_val: CFTypeRef = ptr::null();
+        if AXUIElementCopyParameterizedAttributeValue(
+            element,
+            attr_marker_bounds,
+            marker_range_val,
+            &mut bounds_val,
+        ) == 0
+            && !bounds_val.is_null()
+        {
+            let mut rect = CGRect::default();
+            if AXValueGetValue(
+                bounds_val,
+                K_AX_VALUE_CGRECT_TYPE,
+                &mut rect as *mut CGRect as *mut c_void,
+            ) {
+                bounds = sanitize_bounds(rect);
+            }
+            CFRelease(bounds_val);
+        }
+        CFRelease(attr_marker_bounds);
+        CFRelease(marker_range_val);
+    }
+    CFRelease(attr_marker_range);
+
+    if bounds.is_some() {
+        return bounds;
+    }
+
+    // 2. Native AppKit / Cocoa fallback: `AXSelectedTextRange` (CFRange) -> `AXBoundsForRange`
     let attr_range = make_cf_string(b"AXSelectedTextRange\0");
     let mut range_val: CFTypeRef = ptr::null();
-    let mut bounds: Option<CGRect> = None;
     if AXUIElementCopyAttributeValue(element, attr_range, &mut range_val) == 0
         && !range_val.is_null()
     {
@@ -1072,96 +1334,205 @@ unsafe fn read_ax_selection_bounds(element: AXUIElementRef) -> Option<CGRect> {
     }
     CFRelease(attr_range);
 
-    if bounds.is_some() {
-        return bounds;
-    }
-
-    // 2. WebKit / Chromium / Electron rich-DOM & contenteditable path:
-    //    AXSelectedTextMarkerRange -> AXBoundsForTextMarkerRange
-    let attr_marker_range = make_cf_string(b"AXSelectedTextMarkerRange\0");
-    let mut marker_range_val: CFTypeRef = ptr::null();
-    if AXUIElementCopyAttributeValue(element, attr_marker_range, &mut marker_range_val) == 0
-        && !marker_range_val.is_null()
-    {
-        let attr_marker_bounds = make_cf_string(b"AXBoundsForTextMarkerRange\0");
-        let mut bounds_val: CFTypeRef = ptr::null();
-        if AXUIElementCopyParameterizedAttributeValue(
-            element,
-            attr_marker_bounds,
-            marker_range_val,
-            &mut bounds_val,
-        ) == 0
-            && !bounds_val.is_null()
-        {
-            let mut rect = CGRect::default();
-            if AXValueGetValue(
-                bounds_val,
-                K_AX_VALUE_CGRECT_TYPE,
-                &mut rect as *mut CGRect as *mut c_void,
-            ) {
-                bounds = sanitize_bounds(rect);
-            }
-            CFRelease(bounds_val);
-        }
-        CFRelease(attr_marker_bounds);
-        CFRelease(marker_range_val);
-    }
-    CFRelease(attr_marker_range);
-
     bounds
 }
 
+unsafe fn read_ax_marker_range_string(element: AXUIElementRef) -> Option<String> {
+    let attr_marker_range = make_cf_string(b"AXSelectedTextMarkerRange\0");
+    let mut marker_range_val: CFTypeRef = ptr::null();
+    let mut out: Option<String> = None;
+    if AXUIElementCopyAttributeValue(element, attr_marker_range, &mut marker_range_val) == 0
+        && !marker_range_val.is_null()
+    {
+        let attr_str_for_range = make_cf_string(b"AXStringForTextMarkerRange\0");
+        let mut str_val: CFTypeRef = ptr::null();
+        if AXUIElementCopyParameterizedAttributeValue(
+            element,
+            attr_str_for_range,
+            marker_range_val,
+            &mut str_val,
+        ) == 0
+            && !str_val.is_null()
+        {
+            out = cf_string_to_rust(str_val);
+            CFRelease(str_val);
+        }
+        CFRelease(attr_str_for_range);
+        CFRelease(marker_range_val);
+    }
+    CFRelease(attr_marker_range);
+    out.filter(|s| !clean_ax_extracted_text(s).trim().is_empty())
+}
+
 unsafe fn extract_ax_selection_from_element(element: AXUIElementRef) -> Option<AxSelection> {
-    let editable = read_ax_role_editable(element);
+    let (role, editable) = read_ax_role_and_editable(element);
     let (element_frame, element_collapsed) = read_ax_element_geometry(element);
 
-    let attr_sel = make_cf_string(b"AXSelectedText\0");
-    let mut sel_val: CFTypeRef = ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, attr_sel, &mut sel_val);
-    CFRelease(attr_sel);
-    if err != 0 || sel_val.is_null() {
+    // CRITICAL: Always query `AXSelectedTextMarkerRange` -> `AXStringForTextMarkerRange`
+    // FIRST. On Chromium `<div contenteditable="true">` (`AXRole = AXTextArea`, e.g.
+    // `agentero` ProseMirror + KaTeX), legacy `AXSelectedText` slices `[AXValue
+    // substringWithRange: AXSelectedTextRange]`, whose `CFRange.location` shifts by +N
+    // UTF-16 code units across earlier KaTeX widgets while `AXSelectedTextMarkerRange`
+    // anchors directly to the leaf DOM text nodes.
+    let (raw_text, from_marker_range) = if let Some(marker_str) = read_ax_marker_range_string(element)
+    {
+        (marker_str, true)
+    } else {
+        let legacy = read_ax_string_attr(element, b"AXSelectedText\0")
+            .filter(|v| !clean_ax_extracted_text(v).trim().is_empty())?;
+        (legacy, false)
+    };
+
+    let text = clean_ax_extracted_text(&raw_text);
+    if text.trim().is_empty() {
         return None;
     }
-    let text = cf_string_to_rust(sel_val);
-    CFRelease(sel_val);
-    let text = text?;
+
+    let container_value = if !element_collapsed
+        && matches!(role.as_str(), "AXTextArea" | "AXTextField")
+    {
+        read_ax_string_attr(element, b"AXValue\0")
+            .filter(|v| !v.is_empty() && v.len() <= MAX_AX_CONTAINER_VALUE_BYTES)
+    } else {
+        None
+    };
+
     let bounds = read_ax_selection_bounds(element);
 
     Some(AxSelection {
         text,
+        raw_text,
         editable: editable && !element_collapsed,
+        role,
+        from_marker_range,
+        leaf_verified: false,
+        container_value,
         bounds,
         element_frame,
         element_collapsed,
     })
 }
 
-fn read_via_ax_focused() -> Option<AxSelection> {
+fn ax_candidate_rank(sel: &AxSelection) -> (bool, bool, bool) {
+    (
+        sel.bounds.is_some(),
+        sel.role == "AXWebArea",
+        sel.from_marker_range,
+    )
+}
+
+/// Walk up to `max_levels` `AXParent` nodes starting from `start_element` (consuming
+/// ownership of `start_element`), returning `(best_non_collapsed, level0_raw)`.
+///
+/// Never stops prematurely on an inner `<div contenteditable="true">` (`AXTextArea`)
+/// so enclosing `AXWebArea` roots in Electron/Chromium editors are always reached,
+/// while preserving `editable = true` and `container_value` from inner `AXTextArea` nodes.
+unsafe fn walk_ax_ancestors_for_selection(
+    mut current: AXUIElementRef,
+    max_levels: usize,
+) -> (Option<AxSelection>, Option<AxSelection>) {
+    if current.is_null() {
+        return (None, None);
+    }
+    let attr_parent = make_cf_string(b"AXParent\0");
+    let mut best: Option<AxSelection> = None;
+    let mut immediate_level0: Option<AxSelection> = None;
+    let mut saw_editable = false;
+    let mut nearest_container_value: Option<String> = None;
+
+    for level in 0..max_levels {
+        let (_, node_editable) = read_ax_role_and_editable(current);
+        let (_, node_collapsed) = read_ax_element_geometry(current);
+        if node_editable && !node_collapsed {
+            saw_editable = true;
+        }
+
+        if let Some(mut sel) = extract_ax_selection_from_element(current) {
+            if level == 0 {
+                immediate_level0 = Some(sel.clone());
+            }
+            if !sel.element_collapsed && !sel.text.trim().is_empty() {
+                if sel.editable {
+                    saw_editable = true;
+                } else if saw_editable {
+                    sel.editable = true;
+                }
+                if sel.container_value.is_some() {
+                    nearest_container_value = sel.container_value.clone();
+                } else if nearest_container_value.is_some() {
+                    sel.container_value = nearest_container_value.clone();
+                }
+
+                let is_top_web_area =
+                    sel.role == "AXWebArea" && sel.bounds.is_some() && sel.from_marker_range;
+                let replace = match best {
+                    None => true,
+                    Some(ref prev) => ax_candidate_rank(&sel) >= ax_candidate_rank(prev),
+                };
+                if replace {
+                    best = Some(sel);
+                }
+                if is_top_web_area {
+                    break;
+                }
+            }
+        } else if !node_collapsed && nearest_container_value.is_none() {
+            let (role, _) = read_ax_role_and_editable(current);
+            if matches!(role.as_str(), "AXTextArea" | "AXTextField") {
+                nearest_container_value = read_ax_string_attr(current, b"AXValue\0")
+                    .filter(|v| !v.is_empty() && v.len() <= MAX_AX_CONTAINER_VALUE_BYTES);
+            }
+        }
+
+        let mut parent: CFTypeRef = ptr::null();
+        let perr = AXUIElementCopyAttributeValue(current, attr_parent, &mut parent);
+        CFRelease(current);
+        if perr != 0 || parent.is_null() {
+            current = ptr::null();
+            break;
+        }
+        current = parent;
+    }
+
+    if !current.is_null() {
+        CFRelease(current);
+    }
+    CFRelease(attr_parent);
+
+    if let Some(ref mut b) = best {
+        if saw_editable {
+            b.editable = true;
+        }
+        if b.container_value.is_none() {
+            b.container_value = nearest_container_value;
+        }
+    }
+    (best, immediate_level0)
+}
+
+fn read_via_ax_focused_with_raw() -> (Option<AxSelection>, Option<AxSelection>) {
     unsafe {
         if !AXIsProcessTrusted() {
-            return None;
+            return (None, None);
         }
         let sys = AXUIElementCreateSystemWide();
         if sys.is_null() {
-            return None;
+            return (None, None);
         }
         let attr_focused = make_cf_string(b"AXFocusedUIElement\0");
-        let mut focused: CFTypeRef = ptr::null();
-        let err = AXUIElementCopyAttributeValue(sys, attr_focused, &mut focused);
+        let mut current: CFTypeRef = ptr::null();
+        let err = AXUIElementCopyAttributeValue(sys, attr_focused, &mut current);
         CFRelease(attr_focused);
         CFRelease(sys);
-        if err != 0 || focused.is_null() {
-            return None;
+        if err != 0 || current.is_null() {
+            return (None, None);
         }
-        let out = extract_ax_selection_from_element(focused);
-        CFRelease(focused);
-        out
+        walk_ax_ancestors_for_selection(current, 14)
     }
 }
 
-/// Hit-test the accessibility hierarchy directly under `(x, y)` (walking up at
-/// most 5 parent nodes). Useful when `AXFocusedUIElement` is stuck on a hidden
-/// math/editor `<textarea>` elsewhere in the document.
+/// Hit-test the accessibility hierarchy directly under `(x, y)` (walking up to
+/// 14 parent nodes so deep inline spans reach their enclosing `AXWebArea` root).
 fn read_via_ax_at_point(x: i32, y: i32) -> Option<AxSelection> {
     unsafe {
         if !AXIsProcessTrusted() {
@@ -1177,29 +1548,70 @@ fn read_via_ax_at_point(x: i32, y: i32) -> Option<AxSelection> {
         if err != 0 || current.is_null() {
             return None;
         }
+        walk_ax_ancestors_for_selection(current, 14).0
+    }
+}
 
-        let attr_parent = make_cf_string(b"AXParent\0");
-        let mut found: Option<AxSelection> = None;
-        for _ in 0..5 {
-            if let Some(sel) = extract_ax_selection_from_element(current) {
-                if !sel.text.trim().is_empty() && !sel.element_collapsed {
-                    found = Some(sel);
-                    break;
+/// Read the `AXValue` of the leaf `AXStaticText` node on screen line `y` near `x`.
+/// If `(x, y)` lands in blank left/right paragraph margin whitespace, probes inward
+/// along `dir` (`+1` rightward for selection start, `-1` leftward for selection end)
+/// on the exact same vertical line `y`.
+fn read_leaf_static_text_near_point(
+    x: i32,
+    y: i32,
+    dir: i32,
+    frame_opt: Option<CGRect>,
+) -> Option<String> {
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let step = if dir >= 0 { 1 } else { -1 };
+        let offsets = [
+            0,
+            18 * step,
+            48 * step,
+            96 * step,
+            180 * step,
+            300 * step,
+            -12 * step,
+        ];
+        let mut found: Option<String> = None;
+
+        for dx in offsets {
+            let px = x + dx;
+            if let Some(frame) = frame_opt {
+                if dx != 0
+                    && ((px as f64) < frame.origin.x + 4.0
+                        || (px as f64) > frame.origin.x + frame.size.width - 4.0)
+                {
+                    continue;
                 }
             }
-            let mut parent: CFTypeRef = ptr::null();
-            let perr = AXUIElementCopyAttributeValue(current, attr_parent, &mut parent);
-            CFRelease(current);
-            if perr != 0 || parent.is_null() {
-                current = ptr::null();
-                break;
+            let mut elem: AXUIElementRef = ptr::null();
+            let err = AXUIElementCopyElementAtPosition(sys, px as f32, y as f32, &mut elem);
+            if err != 0 || elem.is_null() {
+                continue;
             }
-            current = parent;
+            let role = read_ax_string_attr(elem, b"AXRole\0").unwrap_or_default();
+            if role == "AXStaticText" {
+                if let Some(val) = read_ax_string_attr(elem, b"AXValue\0") {
+                    let clean = clean_ax_extracted_text(&val);
+                    if !clean.trim().is_empty() {
+                        found = Some(val);
+                        CFRelease(elem);
+                        break;
+                    }
+                }
+            }
+            CFRelease(elem);
         }
-        if !current.is_null() {
-            CFRelease(current);
-        }
-        CFRelease(attr_parent);
+
+        CFRelease(sys);
         found
     }
 }
@@ -1225,7 +1637,7 @@ fn is_editable_element_at_point(x: i32, y: i32) -> bool {
 
         let attr_parent = make_cf_string(b"AXParent\0");
         let mut result = false;
-        for _ in 0..4 {
+        for _ in 0..5 {
             // Explicit AXEditable=false on a child node (e.g. non-editable block
             // inside a larger editor) immediately vetoes in-place replacement.
             if let Some(explicit) = read_ax_bool_attr(current, b"AXEditable\0") {
@@ -1239,7 +1651,8 @@ fn is_editable_element_at_point(x: i32, y: i32) -> bool {
                 }
                 break;
             }
-            if read_ax_role_editable(current) {
+            let (_, role_editable) = read_ax_role_and_editable(current);
+            if role_editable {
                 let (frame, collapsed) = read_ax_element_geometry(current);
                 if !collapsed
                     && frame
@@ -1326,8 +1739,8 @@ fn element_frame_touches_drag(down: (i32, i32), up: (i32, i32), frame: CGRect) -
 /// endpoint, encompass the drag's vertical midpoint, and have a vertical extent
 /// compatible with the drag span.
 fn ax_selection_matches_drag(down: (i32, i32), up: (i32, i32), rect: CGRect) -> bool {
-    let h_tol = 12.0;
-    let v_tol = 5.0;
+    let h_tol = 24.0;
+    let v_tol = 9.0;
     let inside = |px: f64, py: f64| {
         px >= rect.origin.x - h_tol
             && px <= rect.origin.x + rect.size.width + h_tol
@@ -1344,7 +1757,260 @@ fn ax_selection_matches_drag(down: (i32, i32), up: (i32, i32), rect: CGRect) -> 
         return false;
     }
     let drag_span = (dy - uy).abs();
-    rect.size.height <= drag_span + 56.0
+    let max_height = if drag_span <= 12.0 {
+        drag_span + 56.0
+    } else {
+        drag_span * 1.25 + 68.0
+    };
+    rect.size.height <= max_height
+}
+
+/// Check whether `sel` plausibly starts inside `start_leaf`:
+/// either `sel` is wholly contained inside `start_leaf`, starts with `>= 4` non-ws
+/// characters found inside `start_leaf`, or crosses out of the right end of `start_leaf`
+/// (so a non-empty prefix of `sel` matches a suffix of `start_leaf`).
+fn has_leading_overlap(sel: &str, start_leaf: &str) -> bool {
+    let s = collapse_non_ws(&clean_ax_extracted_text(sel));
+    let l = collapse_non_ws(&clean_ax_extracted_text(start_leaf));
+    if s.is_empty() || l.is_empty() {
+        return true;
+    }
+    if l.contains(&s) || s.starts_with(&l) {
+        return true;
+    }
+    let s_chars: Vec<char> = s.chars().collect();
+    let l_chars: Vec<char> = l.chars().collect();
+    let probe_len = s_chars.len().min(l_chars.len()).min(4);
+    if probe_len > 0 {
+        let probe: String = s_chars[..probe_len].iter().collect();
+        if l.contains(&probe) {
+            return true;
+        }
+    }
+    let min_cross = if l_chars.len() >= 2 { 2 } else { 1 };
+    let max_cross = s_chars.len().min(l_chars.len()).min(16);
+    for k in min_cross..=max_cross {
+        if s_chars[..k] == l_chars[l_chars.len() - k..] {
+            return true;
+        }
+    }
+    false
+}
+
+/// Symmetrical check for whether `sel` plausibly ends inside `end_leaf`.
+fn has_trailing_overlap(sel: &str, end_leaf: &str) -> bool {
+    let s = collapse_non_ws(&clean_ax_extracted_text(sel));
+    let l = collapse_non_ws(&clean_ax_extracted_text(end_leaf));
+    if s.is_empty() || l.is_empty() {
+        return true;
+    }
+    if l.contains(&s) || s.ends_with(&l) {
+        return true;
+    }
+    let s_chars: Vec<char> = s.chars().collect();
+    let l_chars: Vec<char> = l.chars().collect();
+    let probe_len = s_chars.len().min(l_chars.len()).min(4);
+    if probe_len > 0 {
+        let probe: String = s_chars[s_chars.len() - probe_len..].iter().collect();
+        if l.contains(&probe) {
+            return true;
+        }
+    }
+    let min_cross = if l_chars.len() >= 2 { 2 } else { 1 };
+    let max_cross = s_chars.len().min(l_chars.len()).min(16);
+    for k in min_cross..=max_cross {
+        if s_chars[s_chars.len() - k..] == l_chars[..k] {
+            return true;
+        }
+    }
+    false
+}
+
+fn leaves_confirm_selection(
+    sel: &str,
+    start_leaf: Option<&str>,
+    end_leaf: Option<&str>,
+) -> bool {
+    let has_any = start_leaf.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || end_leaf.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if !has_any {
+        return false;
+    }
+    let start_ok = start_leaf
+        .filter(|s| !s.trim().is_empty())
+        .map(|sl| has_leading_overlap(sel, sl))
+        .unwrap_or(true);
+    let end_ok = end_leaf
+        .filter(|s| !s.trim().is_empty())
+        .map(|el| has_trailing_overlap(sel, el))
+        .unwrap_or(true);
+    start_ok && end_ok
+}
+
+fn is_widget_or_line_break_char(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{feff}' | '\u{fffc}')
+}
+
+fn untrimmed_boundary_matches_leaf(cand: &str, leaf: &str, check_start: bool) -> bool {
+    let cand_chars: Vec<char> = cand.chars().collect();
+    if cand_chars.is_empty() {
+        return false;
+    }
+    if check_start {
+        if is_widget_or_line_break_char(cand_chars[0]) && !leaf.starts_with(cand_chars[0]) {
+            return false;
+        }
+        let n = cand_chars.len().min(4);
+        let probe: String = cand_chars[..n].iter().collect();
+        if leaf.contains(&probe) {
+            return true;
+        }
+        has_leading_overlap(cand, leaf)
+    } else {
+        let last = cand_chars[cand_chars.len() - 1];
+        if is_widget_or_line_break_char(last) && !leaf.ends_with(last) {
+            return false;
+        }
+        let n = cand_chars.len().min(4);
+        let probe: String = cand_chars[cand_chars.len() - n..].iter().collect();
+        if leaf.contains(&probe) {
+            return true;
+        }
+        has_trailing_overlap(cand, leaf)
+    }
+}
+
+/// Repair any Chromium `CFRange` UTF-16 offset drift (`+K` or `-K` code units inside
+/// `container_value`) when `raw_selected` spills outside the leaf `AXStaticText` nodes
+/// hit at the drag start/end coordinates.
+///
+/// Operates in raw UTF-16 space BEFORE stripping `U+FEFF` / `U+FFFC` so exact UTF-16
+/// selection length `L` is preserved (`+18` missing prefix == `+18` trailing spillover).
+fn repair_shifted_ax_text_with_leaves(
+    raw_selected: &str,
+    container_value: Option<&str>,
+    start_leaf: Option<&str>,
+    end_leaf: Option<&str>,
+) -> String {
+    let cleaned = clean_ax_extracted_text(raw_selected);
+    if cleaned.trim().is_empty() {
+        return cleaned;
+    }
+    let sl_opt = start_leaf.filter(|s| !s.trim().is_empty());
+    let el_opt = end_leaf.filter(|s| !s.trim().is_empty());
+    if sl_opt.is_none() && el_opt.is_none() {
+        return cleaned;
+    }
+
+    let start_ok = sl_opt
+        .map(|sl| has_leading_overlap(&cleaned, sl))
+        .unwrap_or(true);
+    let end_ok = el_opt
+        .map(|el| has_trailing_overlap(&cleaned, el))
+        .unwrap_or(true);
+    if start_ok && end_ok {
+        return cleaned;
+    }
+
+    let Some(container) = container_value.filter(|c| !c.is_empty()) else {
+        return cleaned;
+    };
+    let container_u16: Vec<u16> = container.encode_utf16().collect();
+    let raw_u16: Vec<u16> = raw_selected.encode_utf16().collect();
+    let len = raw_u16.len();
+    if len == 0 || len > container_u16.len() {
+        return cleaned;
+    }
+
+    let max_shift: usize = 256;
+    let mut raw_positions: Vec<usize> = Vec::new();
+    for pos in 0..=(container_u16.len() - len) {
+        if container_u16[pos..pos + len] == raw_u16[..] {
+            raw_positions.push(pos);
+            if raw_positions.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    let candidate_matches = |cand: &str| -> bool {
+        let s_match = sl_opt
+            .map(|sl| untrimmed_boundary_matches_leaf(cand, sl, true))
+            .unwrap_or(true);
+        let e_match = el_opt
+            .map(|el| untrimmed_boundary_matches_leaf(cand, el, false))
+            .unwrap_or(true);
+        s_match && e_match
+    };
+
+    for raw_pos in raw_positions {
+        // 1. Forward shift (`+k`): `raw_selected` spilled past `end_leaf` -> shift backward (`raw_pos - k`).
+        if !end_ok || !start_ok {
+            let max_back = raw_pos.min(max_shift);
+            let mut first_valid: Option<String> = None;
+            for k in 1..=max_back {
+                let cand_start = raw_pos - k;
+                let Ok(cand) = String::from_utf16(&container_u16[cand_start..cand_start + len])
+                else {
+                    continue;
+                };
+                if !candidate_matches(&cand) {
+                    continue;
+                }
+                let at_block_or_span_start = cand_start == 0
+                    || matches!(
+                        container_u16[cand_start - 1],
+                        0x000A | 0x000D | 0xFEFF | 0xFFFC
+                    )
+                    || sl_opt
+                        .map(|sl| {
+                            let prefix: String = cand.chars().take(4).collect();
+                            !prefix.is_empty() && sl.starts_with(&prefix)
+                        })
+                        .unwrap_or(false);
+                if at_block_or_span_start {
+                    return clean_ax_extracted_text(&cand);
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(cand);
+                }
+            }
+            if let Some(best_cand) = first_valid {
+                return clean_ax_extracted_text(&best_cand);
+            }
+        }
+
+        // 2. Backward shift (`-k`): `raw_selected` started before `start_leaf` -> shift forward (`raw_pos + k`).
+        if !start_ok {
+            let max_fwd = (container_u16.len() - len - raw_pos).min(max_shift);
+            for k in 1..=max_fwd {
+                let cand_start = raw_pos + k;
+                let Ok(cand) = String::from_utf16(&container_u16[cand_start..cand_start + len])
+                else {
+                    continue;
+                };
+                if candidate_matches(&cand) {
+                    return clean_ax_extracted_text(&cand);
+                }
+            }
+        }
+    }
+
+    cleaned
+}
+
+fn ordered_drag_endpoints(down: (i32, i32), up: (i32, i32)) -> ((i32, i32), (i32, i32)) {
+    if (down.1 - up.1).abs() > 8 {
+        if down.1 < up.1 {
+            (down, up)
+        } else {
+            (up, down)
+        }
+    } else if down.0 <= up.0 {
+        (down, up)
+    } else {
+        (up, down)
+    }
 }
 
 #[derive(Default)]
@@ -1353,9 +2019,8 @@ struct AxHistory {
     last_ax_text: Option<String>,
     /// Most recent selection text actually delivered to PickBar UI.
     last_delivered_text: Option<String>,
-    /// `AXSelectedText` strings proven stale (contradicted by `Cmd+C` or rejected
-    /// by element/selection geometry). Kept in a ring buffer so a permanently stuck
-    /// math-block `<textarea>` cannot alternate back in after a successful `Cmd+C`.
+    /// `AXSelectedText` / hijacked clipboard strings proven stale (contradicted by
+    /// verified bounds / drag leaves or rejected by element/selection geometry).
     poisoned_ax_texts: VecDeque<String>,
 }
 
@@ -1438,7 +2103,7 @@ static AX_HISTORY: Mutex<AxHistory> = Mutex::new(AxHistory {
 ///
 /// Crucially, `sel.bounds == None` is NEVER trusted without `Cmd+C`: WebKit/Chromium
 /// `contenteditable` editors and collapsed math `<textarea>` nodes often omit
-/// `CFRange` bounds while holding a stale selection from an earlier block.
+/// bounds while holding a stale selection from an earlier block.
 fn can_trust_ax_without_clipboard(
     sel: &AxSelection,
     drag_anchors: Option<((i32, i32), (i32, i32))>,
@@ -1459,6 +2124,9 @@ fn can_trust_ax_without_clipboard(
             };
             if !ax_selection_matches_drag(down, up, bounds) {
                 return false;
+            }
+            if sel.from_marker_range && sel.leaf_verified {
+                return !history.is_poisoned(&sel.text);
             }
             !history.is_suspicious(&sel.text, true)
         }
@@ -1490,137 +2158,411 @@ fn is_ax_element_plausible_for_drag(
     true
 }
 
+/// Stricter geometry verification: requires concrete `AXBoundsForRange` or
+/// `AXBoundsForTextMarkerRange` matching the drag endpoints. Elements with
+/// `bounds == None` (typical of stuck CodeMirror/KaTeX math `<textarea>` focus
+/// traps) NEVER pass this check.
+fn has_verified_ax_bounds(
+    sel: &AxSelection,
+    drag_anchors: Option<((i32, i32), (i32, i32))>,
+) -> bool {
+    if !is_ax_element_plausible_for_drag(sel, drag_anchors) {
+        return false;
+    }
+    match (drag_anchors, sel.bounds) {
+        (Some((down, up)), Some(rect)) => ax_selection_matches_drag(down, up, rect),
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Pure decision helper (unit-tested below): can a delayed AX `recheck` be accepted
+/// after `Cmd+C` produced zero pasteboard change?
+///
+/// Never accepts an unchanging, bounds-less `AXSelectedText` on a mouse drag — that
+/// was how a stuck formula widget (`bounds == None`) leaked through when `Cmd+C` failed.
+fn should_accept_ax_fallback_after_empty_clipboard(
+    initial_ax_text: &str,
+    recheck: &AxSelection,
+    drag_anchors: Option<((i32, i32), (i32, i32))>,
+    history: &AxHistory,
+) -> bool {
+    let clean = recheck.text.trim();
+    if clean.is_empty() || !is_ax_element_plausible_for_drag(recheck, drag_anchors) {
+        return false;
+    }
+    if history.is_suspicious(clean, true) {
+        return false;
+    }
+    let verified_bounds = has_verified_ax_bounds(recheck, drag_anchors);
+    let updated_since_first_read = clean != initial_ax_text.trim();
+    match drag_anchors {
+        Some(_) => verified_bounds || updated_since_first_read,
+        None => true,
+    }
+}
+
+/// Reconcile a non-empty clipboard probe `copied` against an `AxSelection` candidate
+/// and optional drag-endpoint leaf text.
+///
+/// Protects against `agentero` / ProseMirror+KaTeX hidden `<textarea>` focus traps
+/// where synthetic `Cmd+C` copies an earlier math formula (`$$\n\mathrm{Soft}...\n$$`)
+/// even though the user dragged across an unrelated prose paragraph.
+fn reconcile_clipboard_and_ax_selection(
+    copied: &str,
+    ax_opt: Option<&AxSelection>,
+    drag_anchors: Option<((i32, i32), (i32, i32))>,
+    drag_leaf_probe: Option<&str>,
+    fallback_editable: bool,
+    history: &mut AxHistory,
+) -> Option<(String, bool, bool)> {
+    if let Some(ax_sel) = ax_opt {
+        let same_content = collapse_non_ws(copied) == collapse_non_ws(&ax_sel.text)
+            || shares_selection_content(&ax_sel.text, copied);
+        let ax_verified =
+            has_verified_ax_bounds(ax_sel, drag_anchors) && !history.is_poisoned(&ax_sel.text);
+        if !same_content && (history.is_poisoned(copied) || ax_verified) {
+            history.poison(copied);
+            if ax_verified || !history.is_poisoned(&ax_sel.text) {
+                history.record_verified_ax(&ax_sel.text);
+                return Some((ax_sel.text.clone(), ax_sel.editable, true));
+            }
+            return None;
+        }
+
+        let contradicted = if !same_content {
+            Some(ax_sel.text.as_str())
+        } else {
+            Some(copied)
+        };
+        history.record_clipboard_delivery(copied, contradicted);
+        let editable = if ax_verified {
+            ax_sel.editable
+        } else {
+            fallback_editable
+        };
+        return Some((copied.to_string(), editable, false));
+    }
+
+    // No AX selection candidate: if `copied` is an already-poisoned stuck focus-trap
+    // formula AND the leaf text directly under the drag does not share content with
+    // `copied`, refuse to pollute `ACTIVE_MOUSE_SELECTION` with the stuck formula.
+    if drag_anchors.is_some() && history.is_poisoned(copied) {
+        if let Some(leaf) = drag_leaf_probe.filter(|s| !s.trim().is_empty()) {
+            if !shares_selection_content(leaf, copied) {
+                return None;
+            }
+        }
+    }
+
+    history.record_clipboard_delivery(copied, None);
+    Some((copied.to_string(), fallback_editable, false))
+}
+
+fn verify_and_repair_ax_candidate_for_drag(
+    mut sel: AxSelection,
+    drag_anchors: Option<((i32, i32), (i32, i32))>,
+) -> AxSelection {
+    if let Some((down, up)) = drag_anchors {
+        let (start_pt, end_pt) = ordered_drag_endpoints(down, up);
+        let start_leaf =
+            read_leaf_static_text_near_point(start_pt.0, start_pt.1, 1, sel.element_frame);
+        let end_leaf =
+            read_leaf_static_text_near_point(end_pt.0, end_pt.1, -1, sel.element_frame);
+        let repaired = repair_shifted_ax_text_with_leaves(
+            &sel.raw_text,
+            sel.container_value.as_deref(),
+            start_leaf.as_deref(),
+            end_leaf.as_deref(),
+        );
+        sel.leaf_verified =
+            leaves_confirm_selection(&repaired, start_leaf.as_deref(), end_leaf.as_deref());
+        sel.text = repaired;
+    }
+    sel
+}
+
 fn read_best_ax_candidate(
     drag_anchors: Option<((i32, i32), (i32, i32))>,
 ) -> Option<AxSelection> {
-    let focused = read_via_ax_focused();
-    if let Some(ref sel) = focused {
-        if !sel.text.trim().is_empty() && is_ax_element_plausible_for_drag(sel, drag_anchors) {
-            return focused;
+    let (focused, focused_immediate) = read_via_ax_focused_with_raw();
+
+    // If the immediate `AXFocusedUIElement` is a collapsed (<2x2 pt) or distant
+    // hidden `<textarea>` (e.g. `agentero`'s stuck KaTeX math widget), poison its
+    // stale selection immediately so neither AX fallback nor hijacked `Cmd+C` can
+    // leak that formula into PickBar or the user's clipboard.
+    if let Some(ref raw_focus) = focused_immediate {
+        if !raw_focus.text.trim().is_empty()
+            && (raw_focus.element_collapsed
+                || (drag_anchors.is_some()
+                    && (!is_ax_element_plausible_for_drag(raw_focus, drag_anchors)
+                        || raw_focus.bounds.is_none())))
+        {
+            let focus_differs_from_best = focused
+                .as_ref()
+                .map(|b| collapse_non_ws(&b.text) != collapse_non_ws(&raw_focus.text))
+                .unwrap_or(raw_focus.element_collapsed || !is_ax_element_plausible_for_drag(raw_focus, drag_anchors));
+            if focus_differs_from_best {
+                if let Ok(mut hist) = AX_HISTORY.lock() {
+                    hist.poison(&raw_focus.text);
+                }
+            }
         }
     }
-    if let Some((_, up)) = drag_anchors {
-        if let Some(hit) = read_via_ax_at_point(up.0, up.1) {
+
+    if let Some(ref sel) = focused {
+        // Short-circuit on `focused` only when it already reached a verified-bounds
+        // element (`AXWebArea` or verified native control) matching the drag.
+        if !sel.text.trim().is_empty()
+            && has_verified_ax_bounds(sel, drag_anchors)
+            && (sel.role == "AXWebArea" || sel.from_marker_range || drag_anchors.is_none())
+        {
+            return Some(verify_and_repair_ax_candidate_for_drag(
+                sel.clone(),
+                drag_anchors,
+            ));
+        }
+    }
+
+    if let Some((down, up)) = drag_anchors {
+        // Probe `up` first, then `down` (multi-paragraph drags frequently end in the
+        // blank right margin past the last character while `down` sits directly on text).
+        let mut point_hit = read_via_ax_at_point(up.0, up.1);
+        let up_verified = point_hit
+            .as_ref()
+            .map(|h| !h.text.trim().is_empty() && has_verified_ax_bounds(h, drag_anchors))
+            .unwrap_or(false);
+        if !up_verified && (down.0 != up.0 || down.1 != up.1) {
+            if let Some(down_hit) = read_via_ax_at_point(down.0, down.1) {
+                if !down_hit.text.trim().is_empty()
+                    && (has_verified_ax_bounds(&down_hit, drag_anchors) || point_hit.is_none())
+                {
+                    point_hit = Some(down_hit);
+                }
+            }
+        }
+
+        if let Some(hit) = point_hit {
             if !hit.text.trim().is_empty() && is_ax_element_plausible_for_drag(&hit, drag_anchors) {
-                // Poison the contradicted focused element if it held a different stale string
-                if let Some(ref bad_focused) = focused {
-                    if !bad_focused.text.trim().is_empty()
-                        && bad_focused.text.trim() != hit.text.trim()
-                    {
-                        if let Ok(mut hist) = AX_HISTORY.lock() {
-                            hist.poison(&bad_focused.text);
+                let focused_poisoned_or_unverified = focused
+                    .as_ref()
+                    .map(|f| {
+                        f.text.trim().is_empty()
+                            || !has_verified_ax_bounds(f, drag_anchors)
+                            || (hit.role == "AXWebArea" && f.role != "AXWebArea")
+                            || AX_HISTORY
+                                .lock()
+                                .map(|h| h.is_poisoned(&f.text))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(true);
+                if has_verified_ax_bounds(&hit, drag_anchors) || focused_poisoned_or_unverified {
+                    if let Some(ref bad_focused) = focused {
+                        if !bad_focused.text.trim().is_empty()
+                            && collapse_non_ws(&bad_focused.text) != collapse_non_ws(&hit.text)
+                        {
+                            if let Ok(mut hist) = AX_HISTORY.lock() {
+                                hist.poison(&bad_focused.text);
+                            }
                         }
                     }
+                    return Some(verify_and_repair_ax_candidate_for_drag(hit, drag_anchors));
                 }
-                return Some(hit);
             }
         }
     }
-    focused
+
+    focused.map(|sel| verify_and_repair_ax_candidate_for_drag(sel, drag_anchors))
 }
 
+/// Check whether `(x, y)` sits directly on a non-text chrome control (scrollbar,
+/// slider, splitter, menu bar, or resize thumb) where synthetic `Cmd+C` should be skipped.
+fn is_non_text_ui_control_at_point(x: i32, y: i32) -> bool {
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return false;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return false;
+        }
+        let mut elem: AXUIElementRef = ptr::null();
+        let err = AXUIElementCopyElementAtPosition(sys, x as f32, y as f32, &mut elem);
+        CFRelease(sys);
+        if err != 0 || elem.is_null() {
+            return false;
+        }
+        let role = read_ax_string_attr(elem, b"AXRole\0").unwrap_or_default();
+        CFRelease(elem);
+        matches!(
+            role.as_str(),
+            "AXScrollBar"
+                | "AXValueIndicator"
+                | "AXSlider"
+                | "AXSplitter"
+                | "AXMenuBar"
+                | "AXMenuBarItem"
+                | "AXMenu"
+                | "AXMenuItem"
+                | "AXGrowArea"
+        )
+    }
+}
+
+/// Hybrid macOS selection reader:
+/// 1. Reads the verified `AXWebArea` / Cocoa selection via `AXSelectedTextMarkerRange`
+///    -> `AXStringForTextMarkerRange` + `AXBoundsForTextMarkerRange` (with coordinate-anchored
+///    leaf `AXStaticText` verification & UTF-16 drift repair). When verified bounds match
+///    the drag, returns directly in <5ms with ZERO synthetic `Cmd+C` (so stuck math
+///    `<textarea>` focus traps in `agentero` never fire and clipboard HUDs stay quiet).
+/// 2. When `AX` lacks verified bounds (e.g. canvas/PDF/custom controls), probes `Cmd+C` via
+///    `read_via_clipboard` and reconciles against `AX` + `AX_HISTORY` so hijacked formulas
+///    are filtered out and poisoned.
 fn read_selected_text_macos(
     drag_anchors: Option<((i32, i32), (i32, i32))>,
+    cmd_c_gen_at_up: u64,
+    ctrl_c_gen_at_up: u64,
 ) -> Option<(String, bool)> {
-    if let Some(sel) = read_best_ax_candidate(drag_anchors) {
-        if !sel.text.trim().is_empty() {
-            let trust_immediately = AX_HISTORY
-                .lock()
-                .map(|h| can_trust_ax_without_clipboard(&sel, drag_anchors, &h))
-                .unwrap_or(false);
-            if trust_immediately {
-                if let Ok(mut hist) = AX_HISTORY.lock() {
-                    hist.record_verified_ax(&sel.text);
-                }
-                return Some((sel.text, sel.editable));
-            }
-
-            let ax_plausible = is_ax_element_plausible_for_drag(&sel, drag_anchors);
-            if !ax_plausible {
-                if let Ok(mut hist) = AX_HISTORY.lock() {
-                    hist.poison(&sel.text);
-                }
-            }
-
-            // 1) Ground-truth live selection probe via Cmd+C (zero-sentinel
-            //    NSPasteboard.changeCount check — never reads old clipboard data).
-            if let Some(live) = read_via_clipboard() {
-                let same_as_ax = live.trim() == sel.text.trim();
-                let editable = if same_as_ax && ax_plausible {
-                    sel.editable
-                } else {
-                    drag_anchors
-                        .map(|(_, up)| is_editable_element_at_point(up.0, up.1))
-                        .unwrap_or(false)
-                };
-                if let Ok(mut hist) = AX_HISTORY.lock() {
-                    hist.record_clipboard_delivery(&live, Some(&sel.text));
-                }
-                return Some((live, editable));
-            }
-
-            // 2) Cmd+C did not produce new pasteboard data (either the user dragged
-            //    across non-selectable space, or this native control blocks Cmd+C).
-            //    Wait briefly for delayed AX tree publication, then accept ONLY a
-            //    genuinely fresh, non-poisoned, geometrically plausible AX selection.
-            thread::sleep(Duration::from_millis(110));
-            if let Some(recheck) = read_best_ax_candidate(drag_anchors) {
-                let recheck_clean = recheck.text.trim();
-                if !recheck_clean.is_empty()
-                    && is_ax_element_plausible_for_drag(&recheck, drag_anchors)
-                {
-                    let accept_recheck = AX_HISTORY
-                        .lock()
-                        .map(|mut hist| {
-                            if hist.is_suspicious(recheck_clean, true) {
-                                return false;
-                            }
-                            let has_verified_bounds = match (drag_anchors, recheck.bounds) {
-                                (Some((down, up)), Some(rect)) => {
-                                    ax_selection_matches_drag(down, up, rect)
-                                }
-                                (None, Some(_)) => true,
-                                _ => false,
-                            };
-                            let updated_since_first_read = recheck_clean != sel.text.trim();
-                            if has_verified_bounds || updated_since_first_read || ax_plausible {
-                                hist.record_verified_ax(&recheck.text);
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-                    if accept_recheck {
-                        return Some((recheck.text, recheck.editable));
-                    }
-                }
-            }
+    if let Some((_, up)) = drag_anchors {
+        if is_non_text_ui_control_at_point(up.0, up.1) {
             return None;
         }
     }
 
-    let copied = read_via_clipboard()?;
-    if let Ok(mut hist) = AX_HISTORY.lock() {
-        hist.record_clipboard_delivery(&copied, None);
+    let ax_opt = read_best_ax_candidate(drag_anchors);
+    if let Some(ref sel) = ax_opt {
+        let trusted = AX_HISTORY
+            .lock()
+            .map(|mut hist| {
+                let ok = can_trust_ax_without_clipboard(sel, drag_anchors, &hist);
+                if ok {
+                    hist.record_verified_ax(&sel.text);
+                }
+                ok
+            })
+            .unwrap_or(false);
+        if trusted {
+            let editable = sel.editable
+                || drag_anchors
+                    .map(|(_, up)| is_editable_element_at_point(up.0, up.1))
+                    .unwrap_or(false);
+            return Some((sel.text.clone(), editable));
+        }
     }
-    let editable = drag_anchors
+
+    let fallback_editable = drag_anchors
         .map(|(_, up)| is_editable_element_at_point(up.0, up.1))
         .unwrap_or(false);
-    Some((copied, editable))
+
+    if let Some(copied) = read_via_clipboard(cmd_c_gen_at_up, ctrl_c_gen_at_up) {
+        let drag_leaf_probe = if ax_opt.is_none() {
+            drag_anchors.and_then(|(down, up)| {
+                let (start_pt, end_pt) = ordered_drag_endpoints(down, up);
+                read_leaf_static_text_near_point(start_pt.0, start_pt.1, 1, None).or_else(|| {
+                    read_leaf_static_text_near_point(end_pt.0, end_pt.1, -1, None)
+                })
+            })
+        } else {
+            None
+        };
+
+        let reconciled = AX_HISTORY
+            .lock()
+            .ok()
+            .and_then(|mut hist| {
+                reconcile_clipboard_and_ax_selection(
+                    &copied,
+                    ax_opt.as_ref(),
+                    drag_anchors,
+                    drag_leaf_probe.as_deref(),
+                    fallback_editable,
+                    &mut hist,
+                )
+            });
+
+        if let Some((final_text, editable, _used_ax)) = reconciled {
+            return Some((final_text, editable));
+        }
+        return None;
+    }
+
+    // Fallback when Cmd+C produced zero pasteboard change (e.g. non-copyable native control).
+    let initial_ax_text = ax_opt
+        .as_ref()
+        .map(|s| s.text.as_str())
+        .unwrap_or_default();
+    thread::sleep(Duration::from_millis(35));
+    if let Some(recheck) = read_best_ax_candidate(drag_anchors).or(ax_opt.clone()) {
+        let accept = AX_HISTORY
+            .lock()
+            .map(|mut hist| {
+                let ok = should_accept_ax_fallback_after_empty_clipboard(
+                    initial_ax_text,
+                    &recheck,
+                    drag_anchors,
+                    &hist,
+                );
+                if ok {
+                    hist.record_verified_ax(&recheck.text);
+                } else if drag_anchors.is_some() && recheck.bounds.is_none() {
+                    hist.poison(&recheck.text);
+                }
+                ok
+            })
+            .unwrap_or(false);
+        if accept {
+            let editable = if has_verified_ax_bounds(&recheck, drag_anchors) {
+                recheck.editable || fallback_editable
+            } else {
+                fallback_editable
+            };
+            return Some((recheck.text, editable));
+        }
+    }
+
+    None
 }
 
-fn is_non_cmd_modifier_down() -> bool {
+fn is_shift_or_alt_down() -> bool {
     let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
-    let mask =
-        K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE;
+    let mask = K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_ALTERNATE;
     (flags & mask) != 0
+}
+
+fn is_copy_chord_physically_down() -> bool {
+    unsafe {
+        let c_down =
+            CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, K_VK_ANSI_C as u16);
+        if !c_down {
+            return false;
+        }
+        let flags = CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+        (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) != 0
+    }
+}
+
+fn is_own_process_frontmost() -> bool {
+    unsafe {
+        let ws: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        if ws.is_null() {
+            return false;
+        }
+        let front: *mut AnyObject = objc2::msg_send![ws, frontmostApplication];
+        if front.is_null() {
+            return false;
+        }
+        let pid: i32 = objc2::msg_send![front, processIdentifier];
+        pid == (std::process::id() as i32)
+    }
 }
 
 fn send_cmd_key(keycode: u16) {
     unsafe {
         // Private event source prevents residual physical Shift/Option/Control
         // state from turning synthetic Cmd+C into Cmd+Shift+C (DevTools).
+        // Do NOT post synthetic `kVK_Command` (0x37) keyUp with flags=0 here,
+        // because releasing 0x37 in the session stream cancels any physical
+        // Command key the user is already holding down to press Cmd+C.
         let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
         let down = CGEventCreateKeyboardEvent(src, keycode, true);
         let up = CGEventCreateKeyboardEvent(src, keycode, false);
@@ -1631,9 +2573,10 @@ fn send_cmd_key(keycode: u16) {
                 K_CG_EVENT_SOURCE_USER_DATA,
                 PICKBAR_SYNTHETIC_EVENT_TAG,
             );
-            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, down);
             CFRelease(down);
         }
+        thread::sleep(Duration::from_millis(6));
         if !up.is_null() {
             CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
             CGEventSetIntegerValueField(
@@ -1641,7 +2584,7 @@ fn send_cmd_key(keycode: u16) {
                 K_CG_EVENT_SOURCE_USER_DATA,
                 PICKBAR_SYNTHETIC_EVENT_TAG,
             );
-            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, up);
             CFRelease(up);
         }
         if !src.is_null() {
@@ -1682,6 +2625,12 @@ unsafe fn snapshot_macos_pasteboard(pb: *mut AnyObject) -> MacPasteboardSnapshot
                 let Some(uti) = cf_string_to_rust(ty_obj as CFStringRef) else {
                     continue;
                 };
+                if matches!(
+                    uti.as_str(),
+                    "org.nspasteboard.TransientType" | "org.nspasteboard.AutoGeneratedType"
+                ) {
+                    continue;
+                }
                 let data_obj: *mut AnyObject = objc2::msg_send![item, dataForType: ty_obj];
                 if data_obj.is_null() {
                     continue;
@@ -1730,7 +2679,7 @@ unsafe fn restore_macos_pasteboard(pb: *mut AnyObject, snap: MacPasteboardSnapsh
         return;
     }
 
-    for reps in snap.items {
+    for (idx, reps) in snap.items.into_iter().enumerate() {
         let new_item_raw: *mut AnyObject = objc2::msg_send![objc2::class!(NSPasteboardItem), new];
         if new_item_raw.is_null() {
             continue;
@@ -1756,6 +2705,28 @@ unsafe fn restore_macos_pasteboard(pb: *mut AnyObject, snap: MacPasteboardSnapsh
             }
             CFRelease(cf_uti);
         }
+        // Mark restored pasteboard payload as transient/auto-generated (`nspasteboard.org`)
+        // so third-party clipboard HUDs/managers do not pop up the restored old item as a
+        // new copy while standard Cmd+V pasting still works identically.
+        if wrote_any && idx == 0 {
+            let empty_data: *mut AnyObject = objc2::msg_send![objc2::class!(NSData), data];
+            if !empty_data.is_null() {
+                for marker in [
+                    &b"org.nspasteboard.TransientType\0"[..],
+                    &b"org.nspasteboard.AutoGeneratedType\0"[..],
+                ] {
+                    let cf_m = make_cf_string(marker);
+                    if !cf_m.is_null() {
+                        let _: bool = objc2::msg_send![
+                            new_item,
+                            setData: empty_data,
+                            forType: cf_m as *mut AnyObject
+                        ];
+                        CFRelease(cf_m);
+                    }
+                }
+            }
+        }
         if wrote_any {
             let _: () = objc2::msg_send![out_arr, addObject: new_item];
         }
@@ -1767,24 +2738,139 @@ unsafe fn restore_macos_pasteboard(pb: *mut AnyObject, snap: MacPasteboardSnapsh
     }
 }
 
+fn read_current_pasteboard_change_count() -> isize {
+    unsafe {
+        let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
+        let pb: *mut AnyObject = objc2::msg_send![objc2::class!(NSPasteboard), generalPasteboard];
+        let count: isize = if !pb.is_null() {
+            objc2::msg_send![pb, changeCount]
+        } else {
+            -1
+        };
+        if !pool.is_null() {
+            let _: () = objc2::msg_send![pool, drain];
+        }
+        count
+    }
+}
+
+unsafe fn read_pasteboard_utf8(pb: *mut AnyObject) -> Option<String> {
+    let cf_utf8 = make_cf_string(b"public.utf8-plain-text\0");
+    let mut captured: Option<String> = None;
+    if !cf_utf8.is_null() {
+        let ns_str: *mut AnyObject =
+            objc2::msg_send![pb, stringForType: cf_utf8 as *mut AnyObject];
+        if !ns_str.is_null() {
+            captured = cf_string_to_rust(ns_str as CFStringRef);
+        }
+        CFRelease(cf_utf8);
+    }
+    captured
+}
+
+unsafe fn write_utf8_to_pasteboard_obj(pb: *mut AnyObject, text: &str) {
+    let _: isize = objc2::msg_send![pb, clearContents];
+    let cf_utf8 = make_cf_string(b"public.utf8-plain-text\0");
+    let cf_val = make_cf_string_from_str(text);
+    if !cf_utf8.is_null() && !cf_val.is_null() {
+        let _: bool = objc2::msg_send![
+            pb,
+            setString: cf_val as *mut AnyObject,
+            forType: cf_utf8 as *mut AnyObject
+        ];
+    }
+    if !cf_val.is_null() {
+        CFRelease(cf_val);
+    }
+    if !cf_utf8.is_null() {
+        CFRelease(cf_utf8);
+    }
+}
+
+/// Synchronize `NSPasteboard` when the user pressed `Ctrl+C` or `Cmd+C` in the narrow
+/// window between `mouseUp` and `SelectionCandidate` completion.
+fn sync_pasteboard_if_manual_copy_occurred_since_up(
+    clean_text: &str,
+    app_name: &str,
+    pb_before_candidate: isize,
+    cmd_c_gen_at_up: u64,
+    ctrl_c_gen_at_up: u64,
+) {
+    let cmd_c_pressed = USER_CMD_C_GEN.load(Ordering::SeqCst) != cmd_c_gen_at_up;
+    let ctrl_c_pressed = USER_CTRL_C_GEN.load(Ordering::SeqCst) != ctrl_c_gen_at_up;
+    if !cmd_c_pressed && !ctrl_c_pressed {
+        return;
+    }
+    let is_ctrl_only = !cmd_c_pressed && ctrl_c_pressed;
+    if is_ctrl_only && is_terminal_app_name(app_name) {
+        return;
+    }
+
+    unsafe {
+        let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
+        let pb: *mut AnyObject = objc2::msg_send![objc2::class!(NSPasteboard), generalPasteboard];
+        if !pb.is_null() {
+            let now_count: isize = objc2::msg_send![pb, changeCount];
+            let count_changed = pb_before_candidate >= 0 && now_count != pb_before_candidate;
+            let clip_text = read_pasteboard_utf8(pb);
+            let already_exact = clip_text
+                .as_deref()
+                .map(|c| c.trim() == clean_text.trim())
+                .unwrap_or(false);
+            if !already_exact {
+                let need_write = AX_HISTORY
+                    .lock()
+                    .map(|mut hist| {
+                        let heal = should_heal_manual_copy(
+                            clean_text,
+                            clip_text.as_deref(),
+                            count_changed,
+                            is_ctrl_only,
+                            app_name,
+                            &hist,
+                        );
+                        if heal && count_changed {
+                            if let Some(ref stale) = clip_text {
+                                if collapse_non_ws(stale) != collapse_non_ws(clean_text) {
+                                    hist.poison(stale);
+                                }
+                            }
+                        }
+                        heal
+                    })
+                    .unwrap_or(false);
+                if need_write {
+                    write_utf8_to_pasteboard_obj(pb, clean_text);
+                }
+            }
+        }
+        if !pool.is_null() {
+            let _: () = objc2::msg_send![pool, drain];
+        }
+    }
+}
+
 /// Zero-sentinel, multi-UTI preserving `Cmd+C` probe backed by `NSPasteboard.changeCount`.
 ///
-/// Why `changeCount` instead of writing a sentinel string:
-/// 1. If `Cmd+C` copies nothing, `changeCount` stays unchanged: PickBar returns `None`
-///    immediately, never misreads an older formula/text sitting on the user's clipboard,
-///    and never touches the clipboard or triggers Raycast/Maccy clipboard history entries.
-/// 2. Full `NSPasteboardItem` UTI snapshotting preserves copied Finder files (`public.file-url`),
-///    images, HTML, RTF, PDF, and plain text identically.
-fn read_via_clipboard() -> Option<String> {
-    // Wait briefly if the user is releasing Shift/Option/Control (e.g. Shift+Click selection).
-    for _ in 0..8 {
-        if !is_non_cmd_modifier_down() {
+/// - Tracks `cmd_c_gen_at_up` (`⌘C`) separately from `ctrl_c_gen_at_up` (`⌃C`):
+///   if the user pressed `⌃C` right after `mouseUp`, macOS did not copy natively, so
+///   PickBar still executes `send_cmd_key(8)` AND skips `restore_macos_pasteboard` so
+///   the exact copied selection stays on the user's clipboard!
+/// - Does NOT abort when `Control` is held down, so holding `Ctrl` to press `Ctrl+C`
+///   never blocks selection capture.
+fn read_via_clipboard(cmd_c_gen_at_up: u64, ctrl_c_gen_at_up: u64) -> Option<String> {
+    for _ in 0..5 {
+        if !is_shift_or_alt_down() {
             break;
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(12));
     }
-    if is_non_cmd_modifier_down() {
-        return None;
+
+    for _ in 0..6 {
+        if !is_own_process_frontmost() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(14));
     }
 
     unsafe {
@@ -1796,7 +2882,22 @@ fn read_via_clipboard() -> Option<String> {
                 return None;
             }
 
-            let manual_copy_before = USER_MANUAL_COPY_GEN.load(Ordering::SeqCst);
+            let user_pressed_cmd_c = USER_CMD_C_GEN.load(Ordering::SeqCst) != cmd_c_gen_at_up;
+            if user_pressed_cmd_c {
+                // Wait briefly in case the user's physical Cmd+C is still settling on NSPasteboard.
+                let c0: isize = objc2::msg_send![pb, changeCount];
+                for _ in 0..6 {
+                    thread::sleep(Duration::from_millis(12));
+                    let c1: isize = objc2::msg_send![pb, changeCount];
+                    if c1 != c0 {
+                        break;
+                    }
+                }
+                if let Some(txt) = read_pasteboard_utf8(pb).filter(|s| !s.trim().is_empty()) {
+                    return Some(txt);
+                }
+            }
+
             let snap = snapshot_macos_pasteboard(pb);
             if snap.aborted_huge {
                 return None;
@@ -1805,34 +2906,29 @@ fn read_via_clipboard() -> Option<String> {
             let initial_count: isize = objc2::msg_send![pb, changeCount];
             send_cmd_key(8); // 'C'
 
-            let mut changed = false;
-            for _ in 0..15 {
+            let mut matched_count: Option<isize> = None;
+            for _ in 0..22 {
                 thread::sleep(Duration::from_millis(12));
                 let now_count: isize = objc2::msg_send![pb, changeCount];
                 if now_count != initial_count {
-                    changed = true;
+                    matched_count = Some(now_count);
                     break;
                 }
             }
 
-            if !changed {
+            let Some(probe_count) = matched_count else {
                 return None;
-            }
+            };
 
-            let cf_utf8 = make_cf_string(b"public.utf8-plain-text\0");
-            let mut captured: Option<String> = None;
-            if !cf_utf8.is_null() {
-                let ns_str: *mut AnyObject =
-                    objc2::msg_send![pb, stringForType: cf_utf8 as *mut AnyObject];
-                if !ns_str.is_null() {
-                    captured = cf_string_to_rust(ns_str as CFStringRef);
-                }
-                CFRelease(cf_utf8);
-            }
+            let captured = read_pasteboard_utf8(pb);
 
-            // Never restore the old clipboard snapshot if the user manually pressed
-            // Cmd+C / Ctrl+C while PickBar's selection probe was in flight.
-            if USER_MANUAL_COPY_GEN.load(Ordering::SeqCst) == manual_copy_before {
+            // Never restore the old clipboard snapshot if the user pressed Cmd+C OR Ctrl+C
+            // at any point since `mouseUp` or if another pasteboard write landed concurrently.
+            let latest_count: isize = objc2::msg_send![pb, changeCount];
+            let any_manual_copy = USER_CMD_C_GEN.load(Ordering::SeqCst) != cmd_c_gen_at_up
+                || USER_CTRL_C_GEN.load(Ordering::SeqCst) != ctrl_c_gen_at_up
+                || is_copy_chord_physically_down();
+            if !any_manual_copy && latest_count == probe_count {
                 restore_macos_pasteboard(pb, snap);
             }
             captured.filter(|s| !s.trim().is_empty())
@@ -1845,7 +2941,175 @@ fn read_via_clipboard() -> Option<String> {
     }
 }
 
+fn collapse_non_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn is_terminal_app_name(app_name: &str) -> bool {
+    let lower = app_name.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "terminal",
+        "iterm",
+        "warp",
+        "ghostty",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "hyper",
+        "tabby",
+        "rio",
+        "终端",
+    ]
+    .iter()
+    .any(|t| lower == *t || lower.contains(t))
+}
+
+fn shares_selection_content(expected: &str, actual: &str) -> bool {
+    let e = collapse_non_ws(expected);
+    let a = collapse_non_ws(actual);
+    if e.is_empty() || a.is_empty() {
+        return false;
+    }
+    if e == a || e.contains(&a) || a.contains(&e) {
+        return true;
+    }
+    let e_chars: Vec<char> = e.chars().collect();
+    if e_chars.len() >= 4 {
+        let prefix: String = e_chars[..4].iter().collect();
+        let suffix: String = e_chars[e_chars.len() - 4..].iter().collect();
+        if a.contains(&prefix) || a.contains(&suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure decision helper (unit-tested below): right after the user selected
+/// `expected_selection` with the mouse (zero intervening clicks or other keys)
+/// and pressed `Cmd+C` (or `Ctrl+C`), should PickBar write `expected_selection`
+/// to `NSPasteboard`?
+///
+/// Handles:
+/// 1. Target app's stuck hidden math `<textarea>` (`agentero` ProseMirror/KaTeX)
+///    hijacking `Cmd+C` or `Ctrl+C` and writing a stale formula (`$$ \mathrm{Soft}... $$`)
+///    instead of the prose paragraph the user actually selected.
+/// 2. `Cmd+C` (or `Ctrl+C` in non-terminal GUI apps) producing zero pasteboard
+///    change right after mouse-selecting `expected_selection`.
+/// Preserves native multi-UTI copies (HTML/RTF) untouched whenever the copied
+/// text legitimately corresponds to `expected_selection`.
+fn should_heal_manual_copy(
+    expected_selection: &str,
+    clip_text: Option<&str>,
+    count_changed: bool,
+    is_ctrl_only: bool,
+    app_name: &str,
+    history: &AxHistory,
+) -> bool {
+    let exp = expected_selection.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    if is_ctrl_only && is_terminal_app_name(app_name) {
+        return false;
+    }
+    if !count_changed {
+        return true;
+    }
+    let Some(actual_raw) = clip_text else {
+        // Non-text UTI copied natively (e.g. image/file) -> preserve untouched.
+        return false;
+    };
+    let actual = actual_raw.trim();
+    if actual.is_empty() {
+        return true;
+    }
+    if collapse_non_ws(actual) == collapse_non_ws(exp) {
+        return false;
+    }
+    if history.is_poisoned(actual) {
+        return true;
+    }
+    !shares_selection_content(exp, actual)
+}
+
+fn heal_manual_copy_if_needed(is_ctrl_only: bool) {
+    if !ACTIVE_SELECTION_LIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(active) = ACTIVE_MOUSE_SELECTION
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|s| s.captured_at.elapsed() <= Duration::from_secs(60))
+    else {
+        return;
+    };
+    if is_ctrl_only && is_terminal_app_name(&active.app_name) {
+        return;
+    }
+
+    let baseline_count = SELECTION_DONE_PB_COUNT.load(Ordering::SeqCst);
+    // Give the foreground app ~60ms to complete its native Cmd+C / Ctrl+C write first.
+    thread::sleep(Duration::from_millis(60));
+    if !ACTIVE_SELECTION_LIVE.load(Ordering::SeqCst) {
+        return;
+    }
+
+    unsafe {
+        let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
+        let pb: *mut AnyObject = objc2::msg_send![objc2::class!(NSPasteboard), generalPasteboard];
+        if !pb.is_null() {
+            let now_count: isize = objc2::msg_send![pb, changeCount];
+            let count_changed = baseline_count >= 0 && now_count != baseline_count;
+            let clip_text = read_pasteboard_utf8(pb);
+
+            let already_exact = !count_changed
+                && clip_text
+                    .as_deref()
+                    .map(|c| c.trim() == active.text.trim())
+                    .unwrap_or(false);
+
+            if !already_exact {
+                let need_heal = AX_HISTORY
+                    .lock()
+                    .map(|mut hist| {
+                        let heal = should_heal_manual_copy(
+                            &active.text,
+                            clip_text.as_deref(),
+                            count_changed,
+                            is_ctrl_only,
+                            &active.app_name,
+                            &hist,
+                        );
+                        if heal && count_changed {
+                            if let Some(ref stale) = clip_text {
+                                if collapse_non_ws(stale) != collapse_non_ws(&active.text) {
+                                    hist.poison(stale);
+                                }
+                            }
+                        }
+                        heal
+                    })
+                    .unwrap_or(false);
+
+                if need_heal {
+                    write_utf8_to_pasteboard_obj(pb, &active.text);
+                }
+            }
+            let final_count: isize = objc2::msg_send![pb, changeCount];
+            SELECTION_DONE_PB_COUNT.store(final_count, Ordering::SeqCst);
+        }
+        if !pool.is_null() {
+            let _: () = objc2::msg_send![pool, drain];
+        }
+    }
+}
+
 pub fn paste_replacement(text: &str) -> Result<(), String> {
+    ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
     let snap = unsafe {
         let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
         let pb: *mut AnyObject = objc2::msg_send![objc2::class!(NSPasteboard), generalPasteboard];
@@ -1856,25 +3120,10 @@ pub fn paste_replacement(text: &str) -> Result<(), String> {
             return Err("无法访问系统剪贴板".to_string());
         }
         let s = snapshot_macos_pasteboard(pb);
-        let _: isize = objc2::msg_send![pb, clearContents];
-        let cf_utf8 = make_cf_string(b"public.utf8-plain-text\0");
-        let cf_val = make_cf_string_from_str(text);
-        let ok = if !cf_utf8.is_null() && !cf_val.is_null() {
-            let wrote: bool = objc2::msg_send![
-                pb,
-                setString: cf_val as *mut AnyObject,
-                forType: cf_utf8 as *mut AnyObject
-            ];
-            wrote
-        } else {
-            false
-        };
-        if !cf_val.is_null() {
-            CFRelease(cf_val);
-        }
-        if !cf_utf8.is_null() {
-            CFRelease(cf_utf8);
-        }
+        write_utf8_to_pasteboard_obj(pb, text);
+        let ok = read_pasteboard_utf8(pb)
+            .map(|v| v == text)
+            .unwrap_or(true);
         if !pool.is_null() {
             let _: () = objc2::msg_send![pool, drain];
         }
@@ -1926,7 +3175,12 @@ mod tests {
     ) -> AxSelection {
         AxSelection {
             text: text.to_string(),
+            raw_text: text.to_string(),
             editable: !element_collapsed,
+            role: "AXWebArea".to_string(),
+            from_marker_range: true,
+            leaf_verified: false,
+            container_value: None,
             bounds,
             element_frame,
             element_collapsed,
@@ -2094,5 +3348,186 @@ mod tests {
             assert_eq!(got, kCFBooleanTrue);
             CFRelease(opts);
         }
+    }
+
+    #[test]
+    fn empty_clipboard_never_falls_back_to_unchanging_boundsless_formula() {
+        let hist = AxHistory::default();
+        let formula = "$$ \\mathrm{Soft}(a,\\theta)=\\mathrm{sign}(a)\\cdot\\max(|a|-\\theta,0) $$";
+        let stuck_ax = mock_ax(formula, None, Some(rect(0.0, 0.0, 1400.0, 900.0)), false);
+        let drag = Some(((120, 180), (620, 480)));
+
+        // Unchanging, bounds-less AXSelectedText MUST be rejected when Cmd+C produced nothing.
+        assert!(!should_accept_ax_fallback_after_empty_clipboard(
+            formula, &stuck_ax, drag, &hist
+        ));
+
+        // A genuinely verified multi-paragraph AX selection whose bounds match the drag is accepted.
+        let verified_prose = mock_ax(
+            "机理方法。机器级机电系统使信号参数维度和机理建模不确定性急剧增加",
+            Some(rect(110.0, 175.0, 560.0, 315.0)),
+            Some(rect(0.0, 0.0, 1400.0, 900.0)),
+            false,
+        );
+        assert!(should_accept_ax_fallback_after_empty_clipboard(
+            formula,
+            &verified_prose,
+            drag,
+            &hist
+        ));
+    }
+
+    #[test]
+    fn manual_copy_heals_hijacked_formula_and_preserves_native_copy() {
+        let mut hist = AxHistory::default();
+        let formula = "$$\n\\mathrm{Soft}(a,\\theta)=\\mathrm{sign}(a)\\cdot\\max(|a|-\\theta,0),\n$$";
+        let selected = "随着监测数据增多，AI 被引入部件级 CFD，作为具备自动特征提取能力的端到端范式。";
+        hist.poison(formula);
+
+        // 1. Stuck hidden math `<textarea>` hijacked Cmd+C OR Ctrl+C and wrote `formula` instead of `selected` -> heal!
+        assert!(should_heal_manual_copy(
+            selected,
+            Some(formula),
+            true,
+            false,
+            "agentero",
+            &hist
+        ));
+        assert!(should_heal_manual_copy(
+            selected,
+            Some(formula),
+            true,
+            true,
+            "agentero",
+            &hist
+        ));
+
+        // 2. Even before `formula` was poisoned, completely disjoint clipboard output right after drag -> heal!
+        let fresh_hist = AxHistory::default();
+        assert!(should_heal_manual_copy(
+            selected,
+            Some(formula),
+            true,
+            false,
+            "agentero",
+            &fresh_hist
+        ));
+
+        // 3. Unchanged pasteboard count on Cmd+C or Ctrl+C in non-terminal GUI app -> heal!
+        assert!(should_heal_manual_copy(
+            selected, None, false, false, "agentero", &hist
+        ));
+        assert!(should_heal_manual_copy(
+            selected, None, false, true, "agentero", &hist
+        ));
+
+        // 4. Ctrl+C in Terminal/iTerm2/Warp must NEVER be touched (`SIGINT`)!
+        assert!(!should_heal_manual_copy(
+            selected, None, false, true, "iTerm2", &hist
+        ));
+        assert!(!should_heal_manual_copy(
+            selected, None, false, true, "Terminal", &hist
+        ));
+
+        // 5. Legitimate native copy (exact or rich Markdown expansion sharing content) -> preserve!
+        assert!(!should_heal_manual_copy(
+            selected,
+            Some(selected),
+            true,
+            false,
+            "agentero",
+            &hist
+        ));
+        assert!(!should_heal_manual_copy(
+            "机理方法。4.2 节",
+            Some("机理方法。[4.2 节](#4-2)"),
+            true,
+            false,
+            "agentero",
+            &hist
+        ));
+    }
+
+    #[test]
+    fn repairs_chromium_contenteditable_utf16_offset_shift_exactly() {
+        let exact_target = "源域 CFD 是最基础、最初始的基准：训练集和测试集通常来自同一稳定信号源的不同时间段，工况和传感器配置相同，满足独立同分布（independent and identically distributed，i.i.d.）假设。";
+        let shifted_raw = "：训练集和测试集通常来自同一稳定信号源的不同时间段，工况和传感器配置相同，满足独立同分布（independent and identically distributed，i.i.d.）假设。\n\u{feff}\n\u{feff}\n设源域数据集为 D\ns\n=";
+        let container = format!(
+            "2.1 基准定义\n{}\n\u{feff}\n\u{feff}\n设源域数据集为 D\ns\n= {{(x_i, y_i)}}。",
+            exact_target
+        );
+
+        // Case A: Whole paragraph is a single `AXStaticText` leaf node.
+        let repaired_single_leaf = repair_shifted_ax_text_with_leaves(
+            shifted_raw,
+            Some(&container),
+            Some(exact_target),
+            Some(exact_target),
+        );
+        assert_eq!(repaired_single_leaf, exact_target);
+
+        // Case B: Bold inline leading span `源域 CFD` + trailing prose span.
+        let start_span = "源域 CFD";
+        let end_span = " 是最基础、最初始的基准：训练集和测试集通常来自同一稳定信号源的不同时间段，工况和传感器配置相同，满足独立同分布（independent and identically distributed，i.i.d.）假设。";
+        let repaired_split_spans = repair_shifted_ax_text_with_leaves(
+            shifted_raw,
+            Some(&container),
+            Some(start_span),
+            Some(end_span),
+        );
+        assert_eq!(repaired_split_spans, exact_target);
+
+        // Case C: Already-unshifted `AXStringForTextMarkerRange` selection is untouched
+        // (including mid-span partial selection like `FD 是最基础...`).
+        let partial = "FD 是最基础、最初始的基准：训练集";
+        let untouched = repair_shifted_ax_text_with_leaves(
+            partial,
+            Some(&container),
+            Some(start_span),
+            Some(end_span),
+        );
+        assert_eq!(untouched, partial);
+    }
+
+    #[test]
+    fn reconciles_hijacked_cmd_c_formula_against_verified_ax_selection() {
+        let mut hist = AxHistory::default();
+        let hijacked_clip =
+            "$$\n\\mathrm{Soft}(a,\\theta)=\\mathrm{sign}(a)\\cdot\\max(|a|-\\theta,0),\n$$";
+        let expected = "源域 CFD 是最基础、最初始的基准：训练集和测试集通常来自同一稳定信号源的不同时间段，工况和传感器配置相同，满足独立同分布（independent and identically distributed，i.i.d.）假设。";
+        let drag = Some(((420, 210), (880, 265)));
+        let ax_sel = mock_ax(
+            expected,
+            Some(rect(415.0, 202.0, 520.0, 68.0)),
+            Some(rect(380.0, 80.0, 900.0, 760.0)),
+            false,
+        );
+
+        let (chosen, editable, used_ax) = reconcile_clipboard_and_ax_selection(
+            hijacked_clip,
+            Some(&ax_sel),
+            drag,
+            Some(expected),
+            true,
+            &mut hist,
+        )
+        .expect("should recover verified AX prose over hijacked Cmd+C formula");
+
+        assert_eq!(chosen, expected);
+        assert!(editable);
+        assert!(used_ax);
+        assert!(hist.is_poisoned(hijacked_clip));
+
+        // Even if AX bounds were absent on a subsequent drag, a poisoned formula
+        // contradicted by drag-endpoint leaf text is rejected rather than polluting clipboard.
+        let rejected = reconcile_clipboard_and_ax_selection(
+            hijacked_clip,
+            None,
+            drag,
+            Some("另一段纯文本故障诊断描述"),
+            true,
+            &mut hist,
+        );
+        assert!(rejected.is_none());
     }
 }

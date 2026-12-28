@@ -27,6 +27,7 @@
         "skipTaskbar": true,
         "visible": false,
         "focus": false,
+        "focusable": false,
         "acceptFirstMouse": true
       },
       {
