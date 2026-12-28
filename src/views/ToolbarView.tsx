@@ -26,11 +26,17 @@ export function ToolbarView() {
 
   useEffect(() => {
     document.body.className = 'view-transparent'
+    const pullLatestSelection = () => {
+      invoke<SelectionPayload | null>('get_latest_selection')
+        .then((sel) => {
+          if (sel) setSelection(sel)
+        })
+        .catch(() => {})
+    }
+
     invoke<AppConfig>('get_config').then(setConfig)
     invoke<string>('get_effective_theme').then(applyResolvedTheme)
-    invoke<SelectionPayload | null>('get_latest_selection').then((sel) => {
-      if (sel) setSelection(sel)
-    })
+    pullLatestSelection()
 
     const unSel = listen<SelectionPayload>('toolbar:selection', (ev) => {
       setSelection(ev.payload)
@@ -47,13 +53,20 @@ export function ToolbarView() {
         void invoke('hide_toolbar_window')
       }
     }
+    const onVis = () => {
+      if (!document.hidden) pullLatestSelection()
+    }
     window.addEventListener('keydown', onKey)
+    window.addEventListener('focus', pullLatestSelection)
+    document.addEventListener('visibilitychange', onVis)
 
     return () => {
       unSel.then((f) => f())
       unCfg.then((f) => f())
       unTheme.then((f) => f())
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('focus', pullLatestSelection)
+      document.removeEventListener('visibilitychange', onVis)
     }
   }, [])
 
@@ -129,13 +142,15 @@ export function ToolbarView() {
   }
 
   const handleAction = async (actionId: string) => {
-    if (!selection?.text) return
+    const latest = (await invoke<SelectionPayload | null>('get_latest_selection').catch(() => null)) ?? selection
+    if (latest) setSelection(latest)
+    if (!latest?.text) return
     if (actionId === 'speak') {
       if (speaking) {
         stopSpeaking()
         setSpeaking(false)
       } else {
-        speakText(selection.text, {
+        speakText(latest.text, {
           onLoading: () => setSpeaking(true),
           onStart: () => setSpeaking(true),
           onEnd: () => setSpeaking(false)
@@ -146,8 +161,9 @@ export function ToolbarView() {
     await invoke('trigger_toolbar_action', {
       req: {
         action: actionId,
-        text: selection.text,
-        editable: selection.editable
+        text: latest.text,
+        editable: latest.editable,
+        fromToolbar: true
       }
     })
   }

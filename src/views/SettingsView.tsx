@@ -119,13 +119,19 @@ export function SettingsView() {
     setHistoryList(items)
   }
 
+  const refreshPlatformInfo = () => {
+    invoke<PlatformInfo>('get_platform_info')
+      .then(setPlatform)
+      .catch(() => {})
+  }
+
   useEffect(() => {
     document.body.className = 'view-settings'
 
     invoke<AppConfig>('get_config').then(setConfig)
     invoke<string>('get_effective_theme').then(applyResolvedTheme)
     invoke<DoubaoStatus>('get_doubao_status').then(setDoubao)
-    invoke<PlatformInfo>('get_platform_info').then(setPlatform)
+    refreshPlatformInfo()
     void loadHistory('', false)
 
     const unCfg = listen<AppConfig>('config:changed', (ev) => {
@@ -150,14 +156,33 @@ export function SettingsView() {
       }
     })
 
+    const onVis = () => {
+      if (!document.hidden) refreshPlatformInfo()
+    }
+    window.addEventListener('focus', refreshPlatformInfo)
+    document.addEventListener('visibilitychange', onVis)
+
     return () => {
       unCfg.then((f) => f())
       unTheme.then((f) => f())
       unDb.then((f) => f())
       unHist.then((f) => f())
       unQr.then((f) => f())
+      window.removeEventListener('focus', refreshPlatformInfo)
+      document.removeEventListener('visibilitychange', onVis)
     }
   }, [])
+
+  useEffect(() => {
+    if (
+      platform?.os !== 'macos' ||
+      (platform.accessibilityTrusted && platform.screenRecordingTrusted !== false)
+    ) {
+      return
+    }
+    const timer = window.setInterval(refreshPlatformInfo, 1500)
+    return () => window.clearInterval(timer)
+  }, [platform?.os, platform?.accessibilityTrusted, platform?.screenRecordingTrusted])
 
   useEffect(() => {
     void loadHistory(historyQuery, starredOnly)
@@ -396,12 +421,49 @@ export function SettingsView() {
 
       {activeTab === 'general' ? (
         <main className="settings-scroll">
-          {platform?.os === 'macos' && !platform.accessibilityTrusted && (
-            <div className="notice-banner">
-              <strong>macOS 权限提示：</strong>请前往「系统设置 → 隐私与安全性 → 辅助功能」勾选{' '}
-              <strong>PickBar</strong>，以启用全局自动划词取词。
-            </div>
-          )}
+          {platform?.os === 'macos' &&
+            (!platform.accessibilityTrusted || platform.screenRecordingTrusted === false) && (
+              <div className="notice-banner" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {!platform.accessibilityTrusted && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <span>
+                      <strong>缺少「辅助功能」权限：</strong>全局自动划词与手动取词需要此授权。
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      style={{ flexShrink: 0 }}
+                      onClick={() =>
+                        void invoke('request_accessibility_permission').then(() =>
+                          setTimeout(refreshPlatformInfo, 600)
+                        )
+                      }
+                    >
+                      弹出系统授权
+                    </button>
+                  </div>
+                )}
+                {platform.screenRecordingTrusted === false && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <span>
+                      <strong>缺少「屏幕录制」权限：</strong>截图识图与 OCR（{config.captureShortcut || 'Alt+S'}）需要此授权。
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      style={{ flexShrink: 0 }}
+                      onClick={() =>
+                        void invoke('request_screen_recording_permission').then(() =>
+                          setTimeout(refreshPlatformInfo, 600)
+                        )
+                      }
+                    >
+                      弹出系统授权
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
           {/* Section 1: AI Backend */}
           <section className="card">

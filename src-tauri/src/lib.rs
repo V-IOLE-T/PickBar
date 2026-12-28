@@ -18,11 +18,15 @@ use doubao::{
     WorkerChunkMsg,
 };
 use history::{HistoryItem, HistoryStore};
-use prompts::resolve_target_language;
-use screenshot::{capture_virtual_screen, crop_session_region, ScreenCaptureSession};
+use prompts::{resolve_target_language, ChatTurn};
+use screenshot::{
+    capture_virtual_screen, crop_session_region, has_screen_recording_permission,
+    prompt_screen_recording_permission, ScreenCaptureSession,
+};
 use selection::{
-    capture_selection_now, has_accessibility_permission, paste_replacement, start_listener,
-    stop_listener, SelectionControl, SelectionPayload, SelectionSignal,
+    capture_selection_now, has_accessibility_permission, is_system_tcc_dialog_visible,
+    paste_replacement, present_macos_permission_alert, prompt_accessibility_permission,
+    start_listener, stop_listener, SelectionControl, SelectionPayload, SelectionSignal,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,10 +56,10 @@ pub struct AppState {
     pub tray_enabled_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
-const RESULT_MIN_WIDTH: f64 = 360.0;
-const RESULT_MAX_WIDTH: f64 = 1400.0;
-const RESULT_MIN_HEIGHT: f64 = 220.0;
-const RESULT_MAX_HEIGHT: f64 = 1000.0;
+pub(crate) const RESULT_MIN_WIDTH: f64 = 360.0;
+pub(crate) const RESULT_MAX_WIDTH: f64 = 3200.0;
+pub(crate) const RESULT_MIN_HEIGHT: f64 = 200.0;
+pub(crate) const RESULT_MAX_HEIGHT: f64 = 3600.0;
 
 fn resolve_result_size(cfg: &AppConfig, default_w: f64, default_h: f64) -> (f64, f64) {
     let w = cfg
@@ -78,10 +82,12 @@ pub struct RunActionRequest {
     pub text: String,
     pub target_lang: Option<String>,
     pub followup: Option<String>,
+    pub history: Option<Vec<ChatTurn>>,
     pub conversation_id: Option<String>,
     pub bypass_cache: Option<bool>,
     pub editable: Option<bool>,
     pub mode: Option<String>,
+    pub from_toolbar: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +102,7 @@ pub struct ResultOpenPayload {
     pub is_word: bool,
     pub image_data_url: Option<String>,
     pub pinned: bool,
+    pub is_followup: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -347,9 +354,23 @@ fn trigger_toolbar_action(
 ) -> Result<String, String> {
     windows::hide_toolbar(&app);
 
+    // When invoked from the floating selection toolbar, always read the authoritative
+    // latest selection from Rust state so hidden-WebView IPC lag on macOS can never
+    // dispatch an older selection cached in React state.
+    let latest_sel = state.last_selection.lock().unwrap().clone();
+    let (effective_text, editable) = if req.from_toolbar.unwrap_or(false) {
+        latest_sel
+            .as_ref()
+            .filter(|s| !s.text.trim().is_empty())
+            .map(|s| (s.text.clone(), s.editable))
+            .unwrap_or_else(|| (req.text.clone(), req.editable.unwrap_or(false)))
+    } else {
+        (req.text.clone(), req.editable.unwrap_or(false))
+    };
+
     if req.action == "copy" {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-        cb.set_text(req.text).map_err(|e| e.to_string())?;
+        cb.set_text(effective_text).map_err(|e| e.to_string())?;
         return Ok("copied".to_string());
     }
 
@@ -357,20 +378,21 @@ fn trigger_toolbar_action(
     windows::apply_theme_to_all_windows(&app, &cfg.theme);
 
     let target_lang = resolve_target_language(
-        &req.text,
+        &effective_text,
         req.target_lang.as_deref(),
         &cfg.default_target_lang,
     );
     let request_id = Uuid::new_v4().to_string();
-    let editable = req.editable.unwrap_or(false);
     let is_word = req.action == "translate"
         && target_lang == "zh"
-        && prompts::is_single_english_word(&req.text);
+        && prompts::is_single_english_word(&effective_text);
+    let is_followup = req
+        .followup
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
 
-    let (cx, cy) = state
-        .last_selection
-        .lock()
-        .unwrap()
+    let (cx, cy) = latest_sel
         .as_ref()
         .map(|s| (s.x, s.y))
         .unwrap_or((640, 360));
@@ -388,12 +410,13 @@ fn trigger_toolbar_action(
         request_id: request_id.clone(),
         mode: req.mode.unwrap_or_else(|| "text".to_string()),
         action: req.action.clone(),
-        text: req.text.clone(),
+        text: effective_text.clone(),
         target_lang: target_lang.clone(),
         editable,
         is_word,
         image_data_url: None,
         pinned: state.result_pinned.load(Ordering::SeqCst),
+        is_followup,
     };
     let _ = app.emit("result:open", open_payload);
 
@@ -401,6 +424,7 @@ fn trigger_toolbar_action(
     let rt_clone = state.doubao.clone();
     let req_id_clone = request_id.clone();
     let conv_id = req.conversation_id;
+    let history = req.history.unwrap_or_default();
     let bypass_cache = req.bypass_cache.unwrap_or(false);
     tauri::async_runtime::spawn(async move {
         run_ai_stream(
@@ -409,9 +433,10 @@ fn trigger_toolbar_action(
             cfg,
             req_id_clone,
             req.action,
-            req.text,
+            effective_text,
             target_lang,
             req.followup,
+            history,
             conv_id,
             bypass_cache,
         )
@@ -565,6 +590,7 @@ fn submit_screen_capture(
         is_word: false,
         image_data_url: Some(cropped.data_url),
         pinned: state.result_pinned.load(Ordering::SeqCst),
+        is_followup: false,
     };
     let _ = app.emit("result:open", open_payload);
 
@@ -580,6 +606,7 @@ fn submit_screen_capture(
             action,
             target_lang,
             None,
+            Vec::new(),
             None,
         )
         .await;
@@ -595,6 +622,7 @@ fn rerun_vision_action(
     action: String,
     target_lang: Option<String>,
     followup: Option<String>,
+    history: Option<Vec<ChatTurn>>,
     conversation_id: Option<String>,
 ) -> Result<String, String> {
     let data_url = state
@@ -618,6 +646,10 @@ fn rerun_vision_action(
         });
     let request_id = Uuid::new_v4().to_string();
 
+    let is_followup = followup
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     let open_payload = ResultOpenPayload {
         request_id: request_id.clone(),
         mode: "vision".to_string(),
@@ -628,12 +660,14 @@ fn rerun_vision_action(
         is_word: false,
         image_data_url: Some(data_url),
         pinned: state.result_pinned.load(Ordering::SeqCst),
+        is_followup,
     };
     let _ = app.emit("result:open", open_payload);
 
     let app_clone = app.clone();
     let rt_clone = state.doubao.clone();
     let req_id_clone = request_id.clone();
+    let prior_history = history.unwrap_or_default();
     tauri::async_runtime::spawn(async move {
         run_vision_stream(
             app_clone,
@@ -643,6 +677,7 @@ fn rerun_vision_action(
             action,
             resolved_lang,
             followup,
+            prior_history,
             conversation_id,
         )
         .await;
@@ -833,8 +868,27 @@ fn get_platform_info() -> serde_json::Value {
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "accessibilityTrusted": has_accessibility_permission(),
+        "screenRecordingTrusted": has_screen_recording_permission(),
         "version": env!("CARGO_PKG_VERSION")
     })
+}
+
+#[tauri::command]
+fn request_accessibility_permission(app: AppHandle) -> bool {
+    if has_accessibility_permission() {
+        return true;
+    }
+    ensure_accessibility_permission(&app);
+    has_accessibility_permission()
+}
+
+#[tauri::command]
+fn request_screen_recording_permission(app: AppHandle) -> bool {
+    if has_screen_recording_permission() {
+        return true;
+    }
+    ensure_screen_recording_permission(&app);
+    has_screen_recording_permission()
 }
 
 #[tauri::command]
@@ -940,12 +994,69 @@ fn open_quick_input_window(app: &AppHandle) {
         is_word: false,
         image_data_url: None,
         pinned: state.result_pinned.load(Ordering::SeqCst),
+        is_followup: false,
     };
     let _ = app.emit("result:open", open_payload);
 }
 
+/// Trigger macOS's official system Accessibility authorization dialog; if `tccd` suppresses
+/// a repeated system popup (e.g. after a local rebuild with a stale signature or prior denial),
+/// present a native AppKit `NSAlert` that jumps straight to Privacy & Security -> Accessibility.
+fn ensure_accessibility_permission(app: &AppHandle) {
+    if has_accessibility_permission() {
+        return;
+    }
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        if prompt_accessibility_permission() || has_accessibility_permission() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(280));
+        if has_accessibility_permission() || is_system_tcc_dialog_visible() {
+            return;
+        }
+        present_macos_permission_alert(
+            &app_handle,
+            "“PickBar”需要「辅助功能」权限",
+            "全局划词取词需要辅助功能授权。请在系统设置中开启 PickBar；若列表中已勾选旧版本，请先点“-”移除或重新开关一次。",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        );
+    });
+}
+
+/// Trigger macOS's official system Screen Recording authorization dialog; if `tccd` suppresses
+/// a repeated system popup (`CGRequestScreenCaptureAccess` only prompts once per bundle ID),
+/// present a native AppKit `NSAlert` that jumps straight to Privacy & Security -> Screen Recording.
+fn ensure_screen_recording_permission(app: &AppHandle) {
+    if has_screen_recording_permission() {
+        return;
+    }
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        if prompt_screen_recording_permission() || has_screen_recording_permission() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(280));
+        if has_screen_recording_permission() || is_system_tcc_dialog_visible() {
+            return;
+        }
+        present_macos_permission_alert(
+            &app_handle,
+            "“PickBar”需要「屏幕录制」权限",
+            "截图识图与 OCR 需要屏幕录制授权。请在系统设置中开启 PickBar；若列表中已勾选旧版本，请先点“-”移除或重新开关一次。",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        );
+    });
+}
+
 fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     crate::selection::debug_log("open_capture_overlay enter");
+    if !has_screen_recording_permission() {
+        crate::selection::debug_log("missing Screen Recording permission -> skip silently");
+        return Err(
+            "尚未获得「屏幕录制」权限，可在偏好设置中点击「弹出系统授权」开启".to_string(),
+        );
+    }
     windows::hide_toolbar(app);
     hide_result_and_unpin(app, true);
 
@@ -1094,6 +1205,9 @@ fn register_manual_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<()
         if event.state() == ShortcutState::Pressed {
             let h = app_handle.clone();
             std::thread::spawn(move || {
+                if !has_accessibility_permission() {
+                    return;
+                }
                 if let Some(payload) = capture_selection_now() {
                     present_toolbar_for_selection(&h, payload);
                 }
@@ -1329,6 +1443,8 @@ pub fn run() {
             }
 
             if let Some(result_win) = app.get_webview_window("result") {
+                let _ = result_win.set_max_size(None::<tauri::LogicalSize<f64>>);
+                windows::install_result_resize_monitor(&result_win);
                 let h_res = handle.clone();
                 let win_ref = result_win.clone();
                 result_win.on_window_event(move |ev| {
@@ -1363,7 +1479,7 @@ pub fn run() {
                         }
                         let raw_w = (phys.width as f64 / scale).round();
                         let raw_h = (phys.height as f64 / scale).round();
-                        if raw_w < 300.0 || raw_h < 180.0 {
+                        if raw_w < 300.0 || raw_h < 160.0 {
                             return;
                         }
                         let w = raw_w.clamp(RESULT_MIN_WIDTH, RESULT_MAX_WIDTH);
@@ -1492,6 +1608,8 @@ pub fn run() {
                             if !st.result_pinned.load(Ordering::SeqCst) {
                                 windows::hide_result(&app_for_sel);
                                 st.doubao.cancel_current_stream();
+                            } else {
+                                windows::yield_focus_from_pinned_windows(&app_for_sel);
                             }
                         }
                         SelectionSignal::ScrollOutside => {
@@ -1565,6 +1683,8 @@ pub fn run() {
             replace_selection_text,
             open_settings,
             get_platform_info,
+            request_accessibility_permission,
+            request_screen_recording_permission,
             get_latest_selection,
         ])
         .build(tauri::generate_context!())

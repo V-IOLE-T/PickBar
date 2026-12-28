@@ -4,6 +4,8 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 type ResizeDirection = Parameters<ReturnType<typeof getCurrentWindow>['startResizeDragging']>[0]
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronUp,
@@ -27,6 +29,7 @@ import {
 import { SimpleMarkdown } from '../lib/markdown'
 import { speakText, stopSpeaking } from '../lib/speech'
 import {
+  ChatTurn,
   HistoryItem,
   ResultOpenPayload,
   StreamEventPayload,
@@ -47,6 +50,17 @@ const VISION_TABS = [
   { id: 'ocr_extract', label: '提取文字' },
   { id: 'ocr_explain', label: '解释图片' }
 ]
+
+const ACTION_TITLE: Record<string, string> = {
+  translate: '初始翻译',
+  explain: '初始解释',
+  summarize: '初始总结',
+  search: '初始搜索',
+  polish: '初始润色',
+  ocr_translate: '识图翻译',
+  ocr_extract: '提取文字',
+  ocr_explain: '解释图片'
+}
 
 const RESIZE_HANDLES: { dir: ResizeDirection; className: string }[] = [
   { dir: 'North', className: 'resize-handle resize-n' },
@@ -70,32 +84,83 @@ const CHANNEL_LABEL: Record<string, string> = {
   doubao: '豆包账号'
 }
 
+interface ConversationEntry {
+  id: string
+  /** `null` for Turn 0 (initial action); user's follow-up prompt for Turn 1..N */
+  question: string | null
+  title: string
+  answer: string
+  streaming: boolean
+  statusHint: string
+  errorInfo: { code: string; message: string } | null
+  channel: string
+}
+
+interface PendingFollowupMeta {
+  question: string
+  replaceTurnId: string | null
+}
+
 export function ResultView() {
   const [session, setSession] = useState<ResultOpenPayload | null>(null)
   const [inputDraft, setInputDraft] = useState('')
-  const [content, setContent] = useState('')
-  const [statusHint, setStatusHint] = useState('')
-  const [streaming, setStreaming] = useState(false)
+  const [turns, setTurns] = useState<ConversationEntry[]>([])
   const [channel, setChannel] = useState('')
   const [conversationId, setConversationId] = useState<string | null>(null)
-  const [speakingTarget, setSpeakingTarget] = useState<'source' | 'result' | null>(null)
-  const [speakingLoading, setSpeakingLoading] = useState<'source' | 'result' | null>(null)
-  const [errorInfo, setErrorInfo] = useState<{ code: string; message: string } | null>(null)
+  const [speakingKey, setSpeakingKey] = useState<string | null>(null)
+  const [speakingLoadingKey, setSpeakingLoadingKey] = useState<string | null>(null)
   const [pinned, setPinned] = useState(false)
   const [sourceExpanded, setSourceExpanded] = useState(false)
   const [thumbExpanded, setThumbExpanded] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [followup, setFollowup] = useState('')
+  const [showJumpBottom, setShowJumpBottom] = useState(false)
+  const [showJumpTop, setShowJumpTop] = useState(false)
 
   // Inline quick history drawer
   const [historyOpen, setHistoryOpen] = useState(false)
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([])
 
   const activeReqRef = useRef<string>('')
+  const pendingFollowupRef = useRef<PendingFollowupMeta | null>(null)
+  const stickToBottomRef = useRef<boolean>(true)
   const bodyRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const historyOpenRef = useRef(false)
   const pinSeqRef = useRef(0)
+  const turnsCountRef = useRef(0)
+
+  useEffect(() => {
+    turnsCountRef.current = turns.length
+  }, [turns.length])
+
+  const updateScrollIndicators = () => {
+    const el = bodyRef.current
+    if (!el) return
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    stickToBottomRef.current = distFromBottom <= 44
+    const multi = turnsCountRef.current > 1
+    setShowJumpBottom(multi && distFromBottom > 72)
+    setShowJumpTop(multi && el.scrollTop > 120)
+  }
+
+  const scrollToBottom = (smooth = false) => {
+    const el = bodyRef.current
+    if (!el) return
+    stickToBottomRef.current = true
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto'
+    })
+    setShowJumpBottom(false)
+  }
+
+  const scrollToTop = () => {
+    const el = bodyRef.current
+    if (!el) return
+    stickToBottomRef.current = false
+    el.scrollTo({ top: 0, behavior: 'smooth' })
+  }
 
   const handleResizeMouseDown = (dir: ResizeDirection) => (e: React.MouseEvent) => {
     if (e.button !== 0) return
@@ -116,8 +181,8 @@ export function ResultView() {
   const closeResultWindow = () => {
     pinSeqRef.current += 1
     stopSpeaking()
-    setSpeakingTarget(null)
-    setSpeakingLoading(null)
+    setSpeakingKey(null)
+    setSpeakingLoadingKey(null)
     setPinned(false)
     void invoke('hide_result_window')
   }
@@ -128,29 +193,93 @@ export function ResultView() {
 
     const unTheme = listen<string>('theme:resolved', (ev) => applyResolvedTheme(ev.payload))
     const unOpen = listen<ResultOpenPayload>('result:open', (ev) => {
-      activeReqRef.current = ev.payload.requestId
+      const payload = ev.payload
+      activeReqRef.current = payload.requestId
       stopSpeaking()
-      setSpeakingTarget(null)
-      setSpeakingLoading(null)
+      setSpeakingKey(null)
+      setSpeakingLoadingKey(null)
       pinSeqRef.current += 1
-      setPinned(Boolean(ev.payload.pinned))
-      setSession(ev.payload)
+      setPinned(Boolean(payload.pinned))
+      setSession(payload)
       setHistoryOpen(false)
-      setContent('')
-      setStatusHint('')
-      setErrorInfo(null)
+
+      if (payload.isFollowup) {
+        const meta = pendingFollowupRef.current
+        pendingFollowupRef.current = null
+        stickToBottomRef.current = true
+        setTurns((prev) => {
+          if (meta?.replaceTurnId) {
+            const idx = prev.findIndex((t) => t.id === meta.replaceTurnId)
+            if (idx !== -1) {
+              const copy = [...prev]
+              copy[idx] = {
+                ...copy[idx],
+                id: payload.requestId,
+                question: meta.question,
+                answer: '',
+                streaming: true,
+                statusHint: '',
+                errorInfo: null
+              }
+              return copy
+            }
+          }
+          const followupIdx = prev.filter((t) => t.question !== null).length + 1
+          return [
+            ...prev,
+            {
+              id: payload.requestId,
+              question: meta?.question || '继续追问',
+              title: `回答 #${followupIdx}`,
+              answer: '',
+              streaming: true,
+              statusHint: '',
+              errorInfo: null,
+              channel: ''
+            }
+          ]
+        })
+        requestAnimationFrame(() => scrollToBottom(true))
+        return
+      }
+
+      pendingFollowupRef.current = null
       setSourceExpanded(false)
       setThumbExpanded(false)
       setFollowup('')
+      setConversationId(null)
+      setChannel('')
+      setShowJumpBottom(false)
+      setShowJumpTop(false)
+      stickToBottomRef.current = true
 
-      const isEmptyQuickInput = ev.payload.mode === 'input' && !ev.payload.text.trim()
-      setStreaming(!isEmptyQuickInput)
-      if (ev.payload.mode === 'input') {
-        setInputDraft(ev.payload.text || '')
+      const isEmptyQuickInput = payload.mode === 'input' && !payload.text.trim()
+      if (isEmptyQuickInput) {
+        setTurns([])
+      } else {
+        setTurns([
+          {
+            id: payload.requestId,
+            question: null,
+            title: ACTION_TITLE[payload.action] || '初始结果',
+            answer: '',
+            streaming: true,
+            statusHint: '',
+            errorInfo: null,
+            channel: ''
+          }
+        ])
+      }
+
+      if (payload.mode === 'input') {
+        setInputDraft(payload.text || '')
         if (isEmptyQuickInput) {
           setTimeout(() => inputRef.current?.focus(), 40)
         }
       }
+      requestAnimationFrame(() => {
+        if (bodyRef.current) bodyRef.current.scrollTop = 0
+      })
     })
 
     const unPinned = listen<boolean>('result:pinned', (ev) => {
@@ -158,31 +287,72 @@ export function ResultView() {
       setPinned(Boolean(ev.payload))
     })
 
+    const unBlur = listen('result:blur-inputs', () => {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur()
+      }
+    })
+
     const unStream = listen<StreamEventPayload>('ai:stream', (ev) => {
       const p = ev.payload
-      if (p.requestId !== activeReqRef.current) return
-
-      if (p.channel) setChannel(p.channel)
-      if (p.kind === 'start') {
-        setStreaming(true)
-        setErrorInfo(null)
-      } else if (p.kind === 'status' && p.text) {
-        setStatusHint(p.text)
-      } else if (p.kind === 'delta' && p.text) {
-        setStatusHint('')
-        setContent((prev) => prev + p.text)
-      } else if (p.kind === 'done') {
-        setStreaming(false)
-        setStatusHint('')
-        if (p.conversationId) setConversationId(p.conversationId)
-      } else if (p.kind === 'error') {
-        setStreaming(false)
-        setStatusHint('')
-        setErrorInfo({
-          code: p.errorCode || 'api_error',
-          message: p.error || '请求失败'
-        })
+      if (p.channel && p.requestId === activeReqRef.current) {
+        setChannel(p.channel)
       }
+      if (p.kind === 'done' && p.conversationId && p.requestId === activeReqRef.current) {
+        setConversationId(p.conversationId)
+      }
+
+      setTurns((prev) => {
+        const idx = prev.findIndex((t) => t.id === p.requestId)
+        if (idx === -1) return prev
+        const cur = prev[idx]
+        let next = cur
+
+        if (p.kind === 'start') {
+          next = {
+            ...cur,
+            streaming: true,
+            errorInfo: null,
+            channel: p.channel || cur.channel
+          }
+        } else if (p.kind === 'status' && p.text) {
+          next = {
+            ...cur,
+            statusHint: p.text,
+            channel: p.channel || cur.channel
+          }
+        } else if (p.kind === 'delta' && p.text) {
+          next = {
+            ...cur,
+            statusHint: '',
+            answer: cur.answer + p.text,
+            channel: p.channel || cur.channel
+          }
+        } else if (p.kind === 'done') {
+          next = {
+            ...cur,
+            streaming: false,
+            statusHint: '',
+            channel: p.channel || cur.channel
+          }
+        } else if (p.kind === 'error') {
+          next = {
+            ...cur,
+            streaming: false,
+            statusHint: '',
+            channel: p.channel || cur.channel,
+            errorInfo: {
+              code: p.errorCode || 'api_error',
+              message: p.error || '请求失败'
+            }
+          }
+        }
+
+        if (next === cur) return prev
+        const out = [...prev]
+        out[idx] = next
+        return out
+      })
     })
 
     const onKey = (e: KeyboardEvent) => {
@@ -200,42 +370,83 @@ export function ResultView() {
       unTheme.then((f) => f())
       unOpen.then((f) => f())
       unPinned.then((f) => f())
+      unBlur.then((f) => f())
       unStream.then((f) => f())
       window.removeEventListener('keydown', onKey)
     }
   }, [])
 
+  const anyStreaming = turns.some((t) => t.streaming)
+  const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null
+  const latestAnswer = latestTurn?.answer ?? ''
+
+  // Only auto-follow the bottom during streaming if the user hasn't scrolled up to read earlier turns
   useEffect(() => {
-    if (streaming && bodyRef.current) {
-      bodyRef.current.scrollTop = bodyRef.current.scrollHeight
+    const el = bodyRef.current
+    if (!el) return
+    if (anyStreaming && stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight
     }
-  }, [content, streaming])
+    updateScrollIndicators()
+  }, [turns, anyStreaming])
 
   const isVision = session?.mode === 'vision'
   const isInput = session?.mode === 'input'
   const tabs = isVision ? VISION_TABS : TEXT_TABS
   const showLangSelect = session?.action === 'translate' || session?.action === 'ocr_translate'
 
+  const buildPriorHistory = (upToIndex?: number): ChatTurn[] => {
+    const slice = typeof upToIndex === 'number' ? turns.slice(0, upToIndex) : turns
+    const history: ChatTurn[] = []
+    for (const t of slice) {
+      if (!t.answer.trim()) continue
+      if (t.question === null) {
+        const seedPrompt = isVision
+          ? `请执行${t.title}`
+          : `针对以下内容执行${t.title}：\n${(isInput ? inputDraft : session?.text || '').trim()}`
+        history.push({ role: 'user', content: seedPrompt })
+        history.push({ role: 'assistant', content: t.answer.trim() })
+      } else {
+        history.push({ role: 'user', content: t.question.trim() })
+        history.push({ role: 'assistant', content: t.answer.trim() })
+      }
+    }
+    return history.slice(-12)
+  }
+
   const rerun = async (overrides?: {
     action?: string
     text?: string
     targetLang?: string
     followup?: string
+    replaceTurnId?: string | null
+    historyBeforeTurnIndex?: number
     bypassCache?: boolean
   }) => {
     if (!session) return
     const nextAction = overrides?.action ?? session.action
     const nextLang = overrides?.targetLang ?? session.targetLang
-    const isFollowup = Boolean(overrides?.followup)
+    const followupQuestion = overrides?.followup?.trim() || undefined
+    const isFollowup = Boolean(followupQuestion)
+
     if (!isFollowup) {
+      pendingFollowupRef.current = null
       setConversationId(null)
+    } else if (followupQuestion) {
+      pendingFollowupRef.current = {
+        question: followupQuestion,
+        replaceTurnId: overrides?.replaceTurnId ?? null
+      }
     }
+
+    const priorHistory = isFollowup ? buildPriorHistory(overrides?.historyBeforeTurnIndex) : []
 
     if (session.mode === 'vision') {
       await invoke('rerun_vision_action', {
         action: nextAction,
         targetLang: nextLang,
-        followup: overrides?.followup ?? null,
+        followup: followupQuestion ?? null,
+        history: isFollowup ? priorHistory : null,
         conversationId: isFollowup ? conversationId : null
       })
       return
@@ -253,7 +464,8 @@ export function ResultView() {
         action: nextAction,
         text: queryText,
         targetLang: nextLang,
-        followup: overrides?.followup,
+        followup: followupQuestion,
+        history: isFollowup ? priorHistory : undefined,
         conversationId: isFollowup ? conversationId : null,
         bypassCache: overrides?.bypassCache ?? false,
         editable: session.editable,
@@ -262,26 +474,41 @@ export function ResultView() {
     })
   }
 
-  const toggleSpeak = (target: 'source' | 'result', text: string) => {
+  const retrySpecificTurn = async (idx: number) => {
+    const target = turns[idx]
+    if (!target || anyStreaming) return
+    if (idx === 0 || target.question === null) {
+      await rerun({ bypassCache: true })
+      return
+    }
+    await rerun({
+      followup: target.question,
+      replaceTurnId: target.id,
+      historyBeforeTurnIndex: idx,
+      bypassCache: true
+    })
+  }
+
+  const toggleSpeak = (key: string, text: string) => {
     if (!text.trim()) return
-    if (speakingTarget === target || speakingLoading === target) {
+    if (speakingKey === key || speakingLoadingKey === key) {
       stopSpeaking()
-      setSpeakingTarget(null)
-      setSpeakingLoading(null)
+      setSpeakingKey(null)
+      setSpeakingLoadingKey(null)
       return
     }
     speakText(text, {
       onLoading: () => {
-        setSpeakingTarget(null)
-        setSpeakingLoading(target)
+        setSpeakingKey(null)
+        setSpeakingLoadingKey(key)
       },
       onStart: () => {
-        setSpeakingLoading((prev) => (prev === target ? null : prev))
-        setSpeakingTarget(target)
+        setSpeakingLoadingKey((prev) => (prev === key ? null : prev))
+        setSpeakingKey(key)
       },
       onEnd: () => {
-        setSpeakingLoading((prev) => (prev === target ? null : prev))
-        setSpeakingTarget((prev) => (prev === target ? null : prev))
+        setSpeakingLoadingKey((prev) => (prev === key ? null : prev))
+        setSpeakingKey((prev) => (prev === key ? null : prev))
       }
     })
   }
@@ -298,22 +525,24 @@ export function ResultView() {
     }
   }
 
-  const handleCopy = async () => {
-    if (!content.trim()) return
-    await invoke('copy_text', { text: content.trim() })
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1400)
+  const handleCopyText = async (key: string, text: string) => {
+    if (!text.trim()) return
+    await invoke('copy_text', { text: text.trim() })
+    setCopiedKey(key)
+    setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev))
+    }, 1400)
   }
 
   const handleReplace = async () => {
-    if (!content.trim()) return
-    await invoke('replace_selection_text', { text: content.trim() })
+    if (!latestAnswer.trim()) return
+    await invoke('replace_selection_text', { text: latestAnswer.trim() })
   }
 
   const handleFollowupSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     const q = followup.trim()
-    if (!q || !session) return
+    if (!q || !session || anyStreaming) return
     setFollowup('')
     await rerun({ followup: q })
   }
@@ -328,31 +557,100 @@ export function ResultView() {
 
   const loadFromHistory = (item: HistoryItem) => {
     stopSpeaking()
-    setSpeakingTarget(null)
-    setSpeakingLoading(null)
-    activeReqRef.current = `hist_${item.id}`
+    setSpeakingKey(null)
+    setSpeakingLoadingKey(null)
+    const histReqId = `hist_${item.id}`
+    activeReqRef.current = histReqId
+    pendingFollowupRef.current = null
     setHistoryOpen(false)
-    setStreaming(false)
-    setErrorInfo(null)
     setChannel('history')
+    setConversationId(null)
+    setShowJumpBottom(false)
+    setShowJumpTop(false)
+    const act = item.action.startsWith('ocr_') ? 'translate' : item.action
     setSession({
-      requestId: `hist_${item.id}`,
+      requestId: histReqId,
       mode: 'text',
-      action: item.action.startsWith('ocr_') ? 'translate' : item.action,
+      action: act,
       text: item.sourceText,
       targetLang: item.targetLang || 'zh',
       editable: false,
       isWord: false,
       imageDataUrl: null
     })
-    setContent(item.resultText)
+    setTurns([
+      {
+        id: histReqId,
+        question: null,
+        title: ACTION_TITLE[act] || '历史记录',
+        answer: item.resultText,
+        streaming: false,
+        statusHint: '',
+        errorInfo: null,
+        channel: 'history'
+      }
+    ])
   }
 
-  const renderSpeakIcon = (target: 'source' | 'result', size: number) => {
-    if (speakingLoading === target) return <Loader2 size={size} className="spin" />
-    if (speakingTarget === target) return <VolumeX size={size} />
+  const renderSpeakIcon = (key: string, size: number) => {
+    if (speakingLoadingKey === key) return <Loader2 size={size} className="spin" />
+    if (speakingKey === key) return <VolumeX size={size} />
     return <Volume2 size={size} />
   }
+
+  const renderErrorBox = (
+    err: { code: string; message: string },
+    retryIdx: number
+  ) => (
+    <div
+      className={`error-box ${
+        err.code === 'not_logged_in' || err.code === 'auth_expired' ? 'auth' : ''
+      }`}
+    >
+      <div>{err.message}</div>
+      <div className="error-actions">
+        {(err.code === 'not_logged_in' || err.code === 'auth_expired') && (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              void invoke('open_settings')
+              void invoke('start_inline_doubao_qr', { forceFresh: err.code === 'auth_expired' })
+            }}
+          >
+            <QrCode size={13} />
+            扫码登录豆包
+          </button>
+        )}
+        {err.code === 'risk_control' && (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => void invoke('open_doubao_captcha')}
+          >
+            <ShieldAlert size={13} />
+            打开验证窗
+          </button>
+        )}
+        <button type="button" className="btn btn-sm" onClick={() => void retrySpecificTurn(retryIdx)}>
+          <RotateCcw size={12} />
+          重试本轮
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void invoke('open_settings')}
+        >
+          <Settings size={12} />
+          设置
+        </button>
+      </div>
+    </div>
+  )
+
+  const isMultiTurn = turns.length > 1
+  const singleTurn = turns.length === 1 ? turns[0] : null
+  const showFollowupBar = !isInput || turns.length > 0
 
   return (
     <div className="result-shell">
@@ -373,6 +671,17 @@ export function ResultView() {
           </div>
 
           <div className="result-tools">
+            {isMultiTurn && !historyOpen && (
+              <button
+                type="button"
+                className="turn-count-pill"
+                onClick={() => (showJumpBottom ? scrollToBottom(true) : scrollToTop())}
+                title="点击在最早一轮与最新一轮对话之间快速切换"
+              >
+                {turns.length} 轮对话
+              </button>
+            )}
+
             {showLangSelect && session && (
               <select
                 className="lang-select"
@@ -448,7 +757,7 @@ export function ResultView() {
               {inputDraft.trim() && (
                 <button
                   type="button"
-                  className={`icon-btn ${speakingTarget === 'source' || speakingLoading === 'source' ? 'active' : ''}`}
+                  className={`icon-btn ${speakingKey === 'source' || speakingLoadingKey === 'source' ? 'active' : ''}`}
                   onClick={() => toggleSpeak('source', inputDraft)}
                   title="豆包语音朗读输入内容"
                 >
@@ -458,7 +767,7 @@ export function ResultView() {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!inputDraft.trim() || streaming}
+                disabled={!inputDraft.trim() || anyStreaming}
                 onClick={() => void rerun({ text: inputDraft })}
               >
                 <Send size={12} />
@@ -502,15 +811,15 @@ export function ResultView() {
             <div className="source-actions">
               <button
                 type="button"
-                className={`icon-btn ${speakingTarget === 'source' || speakingLoading === 'source' ? 'active' : ''}`}
+                className={`icon-btn ${speakingKey === 'source' || speakingLoadingKey === 'source' ? 'active' : ''}`}
                 onClick={(e) => {
                   e.stopPropagation()
                   toggleSpeak('source', session.text)
                 }}
                 title={
-                  speakingLoading === 'source'
+                  speakingLoadingKey === 'source'
                     ? '正在合成豆包语音…'
-                    : speakingTarget === 'source'
+                    : speakingKey === 'source'
                       ? '停止朗读'
                       : '豆包语音朗读原文 / 单词发音'
                 }
@@ -531,125 +840,187 @@ export function ResultView() {
           </div>
         )}
 
-        {/* Main body OR inline recent history drawer */}
-        <div className="result-body" ref={bodyRef}>
-          {historyOpen ? (
-            <div className="history-drawer">
-              <div className="history-drawer-head">
-                <span>最近查词与收藏（点击回看）</span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void invoke('open_settings')}
-                >
-                  打开完整生词本
-                </button>
-              </div>
-              {historyItems.length === 0 ? (
-                <div className="empty-hint">暂无历史记录，划词或按 Alt+Q 查词后自动记录。</div>
-              ) : (
-                historyItems.map((it) => (
-                  <div
-                    key={it.id}
-                    className="history-mini-item"
-                    onClick={() => loadFromHistory(it)}
+        {/* Scrollable body (single result OR multi-turn conversation timeline OR history drawer) */}
+        <div className="result-body-wrap">
+          <div className="result-body" ref={bodyRef} onScroll={updateScrollIndicators}>
+            {historyOpen ? (
+              <div className="history-drawer">
+                <div className="history-drawer-head">
+                  <span>最近查词与收藏（点击回看）</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void invoke('open_settings')}
                   >
-                    <div className="history-mini-main">
-                      <div className="history-mini-src">{it.sourceText || '[截图识图]'}</div>
-                      <div className="history-mini-res">{it.resultText}</div>
-                    </div>
-                    <button
-                      type="button"
-                      className={`icon-btn ${it.starred ? 'star-on' : ''}`}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void invoke('toggle_history_star', { id: it.id }).then(() => refreshHistory())
-                      }}
-                      title={it.starred ? '取消生词收藏' : '加入生词收藏'}
+                    打开完整生词本
+                  </button>
+                </div>
+                {historyItems.length === 0 ? (
+                  <div className="empty-hint">暂无历史记录，划词或按 Alt+Q 查词后自动记录。</div>
+                ) : (
+                  historyItems.map((it) => (
+                    <div
+                      key={it.id}
+                      className="history-mini-item"
+                      onClick={() => loadFromHistory(it)}
                     >
-                      <Star size={13} fill={it.starred ? 'currentColor' : 'none'} />
-                    </button>
+                      <div className="history-mini-main">
+                        <div className="history-mini-src">{it.sourceText || '[截图识图]'}</div>
+                        <div className="history-mini-res">{it.resultText}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`icon-btn ${it.starred ? 'star-on' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void invoke('toggle_history_star', { id: it.id }).then(() => refreshHistory())
+                        }}
+                        title={it.starred ? '取消生词收藏' : '加入生词收藏'}
+                      >
+                        <Star size={13} fill={it.starred ? 'currentColor' : 'none'} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : isMultiTurn ? (
+              <div className="chat-thread">
+                {turns.map((turn, idx) => (
+                  <div key={turn.id} className="chat-turn-group">
+                    {turn.question !== null && (
+                      <div className="chat-user-row">
+                        <div className="chat-user-bubble">{turn.question}</div>
+                      </div>
+                    )}
+                    <div className="chat-assistant-card">
+                      <div className="chat-turn-head">
+                        <span className="chat-turn-badge">{turn.title}</span>
+                        <div className="chat-turn-actions">
+                          {turn.answer.trim() && (
+                            <>
+                              <button
+                                type="button"
+                                className={`chat-mini-btn ${
+                                  speakingKey === turn.id || speakingLoadingKey === turn.id
+                                    ? 'active'
+                                    : ''
+                                }`}
+                                onClick={() => toggleSpeak(turn.id, turn.answer)}
+                                title="朗读此轮回复"
+                              >
+                                {renderSpeakIcon(turn.id, 12)}
+                              </button>
+                              <button
+                                type="button"
+                                className="chat-mini-btn"
+                                onClick={() => void handleCopyText(turn.id, turn.answer)}
+                                title="复制此轮回复"
+                              >
+                                {copiedKey === turn.id ? <Check size={12} /> : <Copy size={12} />}
+                              </button>
+                            </>
+                          )}
+                          {!anyStreaming && (
+                            <button
+                              type="button"
+                              className="chat-mini-btn"
+                              onClick={() => void retrySpecificTurn(idx)}
+                              title="重新生成此轮回复"
+                            >
+                              <RotateCcw size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {turn.errorInfo ? (
+                        renderErrorBox(turn.errorInfo, idx)
+                      ) : turn.answer ? (
+                        <div>
+                          <SimpleMarkdown content={turn.answer} />
+                          {turn.streaming && <span className="streaming-dot" />}
+                        </div>
+                      ) : turn.streaming ? (
+                        <div className="loading-state">
+                          <Loader2 size={14} className="spin" />
+                          <span>{turn.statusHint || '正在思考…'}</span>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
-                ))
-              )}
-            </div>
-          ) : errorInfo ? (
-            <div
-              className={`error-box ${
-                errorInfo.code === 'not_logged_in' || errorInfo.code === 'auth_expired' ? 'auth' : ''
-              }`}
-            >
-              <div>{errorInfo.message}</div>
-              <div className="error-actions">
-                {(errorInfo.code === 'not_logged_in' || errorInfo.code === 'auth_expired') && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      void invoke('open_settings')
-                      void invoke('start_inline_doubao_qr', { forceFresh: errorInfo.code === 'auth_expired' })
-                    }}
-                  >
-                    <QrCode size={13} />
-                    扫码登录豆包
-                  </button>
-                )}
-                {errorInfo.code === 'risk_control' && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => void invoke('open_doubao_captcha')}
-                  >
-                    <ShieldAlert size={13} />
-                    打开验证窗
-                  </button>
-                )}
-                <button type="button" className="btn btn-sm" onClick={() => void rerun()}>
-                  <RotateCcw size={12} />
-                  重试
-                </button>
+                ))}
+              </div>
+            ) : singleTurn ? (
+              singleTurn.errorInfo ? (
+                renderErrorBox(singleTurn.errorInfo, 0)
+              ) : singleTurn.answer ? (
+                <div>
+                  <SimpleMarkdown content={singleTurn.answer} />
+                  {singleTurn.streaming && <span className="streaming-dot" />}
+                </div>
+              ) : singleTurn.streaming ? (
+                <div className="loading-state">
+                  <Loader2 size={15} className="spin" />
+                  <span>
+                    {singleTurn.statusHint || (isVision ? '豆包正在识图解析…' : '正在思考…')}
+                  </span>
+                </div>
+              ) : null
+            ) : (
+              <div className="empty-hint">
+                在上方输入任意单词或段落并按 <strong>Enter</strong>，即可流式翻译或解析（支持词典音标、多语种翻译与语音朗读）。
+              </div>
+            )}
+          </div>
+
+          {/* Quick jump buttons when scrolling through multi-turn history */}
+          {!historyOpen && isMultiTurn && (showJumpTop || showJumpBottom) && (
+            <div className="chat-jump-bar">
+              {showJumpTop && !showJumpBottom && (
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => void invoke('open_settings')}
+                  className="chat-jump-btn"
+                  onClick={scrollToTop}
+                  title="回到最初回答"
                 >
-                  <Settings size={12} />
-                  设置
+                  <ArrowUp size={12} />
+                  最早一轮
                 </button>
-              </div>
-            </div>
-          ) : content ? (
-            <div>
-              <SimpleMarkdown content={content} />
-              {streaming && <span className="streaming-dot" />}
-            </div>
-          ) : streaming ? (
-            <div className="loading-state">
-              <Loader2 size={15} className="spin" />
-              <span>{statusHint || (isVision ? '豆包正在识图解析…' : '正在思考…')}</span>
-            </div>
-          ) : (
-            <div className="empty-hint">
-              在上方输入任意单词或段落并按 <strong>Enter</strong>，即可流式翻译或解析（支持词典音标、多语种翻译与语音朗读）。
+              )}
+              {showJumpBottom && (
+                <button
+                  type="button"
+                  className="chat-jump-btn"
+                  onClick={() => scrollToBottom(true)}
+                  title="滑到最新对话"
+                >
+                  <ArrowDown size={12} />
+                  最新回复
+                </button>
+              )}
             </div>
           )}
         </div>
 
         {/* Footer with quick follow-up + channel badge + Doubao neural TTS + copy / replace */}
         <div className="result-footer">
-          {!isInput && (
+          {showFollowupBar && (
             <form className="followup-row" onSubmit={(e) => void handleFollowupSubmit(e)}>
               <input
                 type="text"
                 className="followup-input"
-                placeholder={isVision ? '针对这张截图继续追问… (Enter)' : '针对这段内容追问一句… (Enter)'}
+                placeholder={
+                  isVision
+                    ? '针对这张截图继续追问… (Enter，可上下滚动查看全部对话)'
+                    : '针对这段内容继续追问… (Enter，可上下滚动回看历史对话)'
+                }
                 value={followup}
                 onChange={(e) => setFollowup(e.target.value)}
               />
               <button
                 type="submit"
                 className="icon-btn"
-                disabled={!followup.trim() || streaming}
+                disabled={!followup.trim() || anyStreaming}
                 title="发送追问"
               >
                 <Send size={13} />
@@ -666,25 +1037,34 @@ export function ResultView() {
             <div className="footer-btns">
               <button
                 type="button"
-                className={`icon-btn ${speakingTarget === 'result' || speakingLoading === 'result' ? 'active' : ''}`}
-                onClick={() => toggleSpeak('result', content)}
-                disabled={!content.trim()}
+                className={`icon-btn ${
+                  latestTurn &&
+                  (speakingKey === latestTurn.id || speakingLoadingKey === latestTurn.id)
+                    ? 'active'
+                    : ''
+                }`}
+                onClick={() => latestTurn && toggleSpeak(latestTurn.id, latestAnswer)}
+                disabled={!latestAnswer.trim()}
                 title={
-                  speakingLoading === 'result'
+                  latestTurn && speakingLoadingKey === latestTurn.id
                     ? '正在合成豆包语音…'
-                    : speakingTarget === 'result'
-                      ? '停止朗读译文'
-                      : '豆包语音朗读结果'
+                    : latestTurn && speakingKey === latestTurn.id
+                      ? '停止朗读'
+                      : '豆包语音朗读最新回复'
                 }
               >
-                {renderSpeakIcon('result', 13)}
+                {renderSpeakIcon(latestTurn?.id || 'footer', 13)}
               </button>
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void rerun({ bypassCache: true })}
-                disabled={streaming || (isInput && !inputDraft.trim())}
-                title="重新生成"
+                onClick={() =>
+                  turns.length > 0
+                    ? void retrySpecificTurn(turns.length - 1)
+                    : void rerun({ bypassCache: true })
+                }
+                disabled={anyStreaming || (isInput && !inputDraft.trim() && turns.length === 0)}
+                title={isMultiTurn ? '重新生成最新一轮回复' : '重新生成'}
               >
                 <RotateCcw size={12} />
                 重试
@@ -692,19 +1072,20 @@ export function ResultView() {
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void handleCopy()}
-                disabled={!content.trim()}
+                onClick={() => void handleCopyText('footer', latestAnswer)}
+                disabled={!latestAnswer.trim()}
+                title={isMultiTurn ? '复制最新一轮回复' : '复制结果'}
               >
-                {copied ? <Check size={12} /> : <Copy size={12} />}
-                {copied ? '已复制' : '复制'}
+                {copiedKey === 'footer' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedKey === 'footer' ? '已复制' : '复制'}
               </button>
               {!isVision && !isInput && session?.editable && (
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
                   onClick={() => void handleReplace()}
-                  disabled={!content.trim() || streaming}
-                  title="将结果直接替换到原输入框选区"
+                  disabled={!latestAnswer.trim() || anyStreaming}
+                  title="将最新回复直接替换到原输入框选区"
                 >
                   <Replace size={12} />
                   原位替换

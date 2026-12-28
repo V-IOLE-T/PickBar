@@ -353,22 +353,42 @@ fn menu_bar_inset_for_display(origin_x: i32, origin_y: i32, width: u32, fallback
     fallback
 }
 
-/// Silent guard: without Screen Recording permission CGDisplayCreateImage can
-/// return a blank (white) image, which would reveal a full-screen white
-/// overlay. Fail quietly so no overlay is shown instead.
-#[cfg(target_os = "macos")]
-fn has_screen_recording_permission() -> bool {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> bool;
+/// Check whether Screen Recording permission is currently granted on macOS.
+pub fn has_screen_recording_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+        }
+        unsafe { CGPreflightScreenCaptureAccess() }
     }
-    unsafe { CGPreflightScreenCaptureAccess() }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Trigger macOS's official system Screen Recording TCC dialog (`CGRequestScreenCaptureAccess`).
+pub fn prompt_screen_recording_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGRequestScreenCaptureAccess() -> bool;
+        }
+        unsafe { CGRequestScreenCaptureAccess() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn capture_macos() -> Result<ScreenCaptureSession, String> {
     if !has_screen_recording_permission() {
-        return Err("尚未获得「屏幕录制」权限，请在 系统设置 → 隐私与安全性 → 屏幕录制 中勾选 PickBar 后重试".to_string());
+        return Err("尚未获得「屏幕录制」权限，可在偏好设置中点击「弹出系统授权」开启".to_string());
     }
 
     // Capture the display that currently contains the mouse cursor, instead of a

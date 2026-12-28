@@ -119,6 +119,11 @@ export interface SelectionPayload {
   appName: string
 }
 
+export interface ChatTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+
 export interface ResultOpenPayload {
   requestId: string
   mode?: 'text' | 'input' | 'vision'
@@ -129,6 +134,7 @@ export interface ResultOpenPayload {
   isWord: boolean
   imageDataUrl?: string | null
   pinned?: boolean
+  isFollowup?: boolean
 }
 
 export interface StreamEventPayload {
@@ -145,6 +151,7 @@ export interface PlatformInfo {
   os: string
   arch: string
   accessibilityTrusted: boolean
+  screenRecordingTrusted?: boolean
   version: string
 }
 

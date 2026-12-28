@@ -3,7 +3,8 @@ use crate::config::{
     DoubaoTransport,
 };
 use crate::prompts::{
-    build_action_prompt, build_doubao_completion_payload, target_language_label, BuiltPrompt,
+    build_action_prompt, build_doubao_completion_payload, format_history_transcript,
+    sanitize_chat_history, target_language_label, BuiltPrompt, ChatTurn,
 };
 use crate::tts::TtsCache;
 use futures_util::StreamExt;
@@ -694,6 +695,7 @@ pub async fn run_ai_stream(
     text: String,
     target_lang: String,
     followup: Option<String>,
+    history: Vec<ChatTurn>,
     conversation_id: Option<String>,
     bypass_cache: bool,
 ) {
@@ -709,6 +711,7 @@ pub async fn run_ai_stream(
         &text,
         &target_lang,
         followup.as_deref(),
+        &history,
         custom_prompt,
     );
 
@@ -1091,6 +1094,8 @@ pub async fn probe_doubao(app: &AppHandle, rt: Arc<DoubaoRuntime>) -> Result<Str
     let prompt = BuiltPrompt {
         system: String::new(),
         user: "只回复OK".to_string(),
+        history: Vec::new(),
+        stateless_followup_user: None,
         native_cmd: None,
         ability_type: None,
         ability_param: None,
@@ -1888,7 +1893,18 @@ async fn stream_chat_completions(
     if !prompt.system.is_empty() {
         messages.push(json!({ "role": "system", "content": prompt.system }));
     }
-    messages.push(json!({ "role": "user", "content": prompt.user }));
+    if !prompt.history.is_empty() {
+        for turn in &prompt.history {
+            messages.push(json!({ "role": turn.role, "content": turn.content }));
+        }
+        messages.push(json!({ "role": "user", "content": prompt.user }));
+    } else {
+        let user_msg = prompt
+            .stateless_followup_user
+            .as_deref()
+            .unwrap_or(&prompt.user);
+        messages.push(json!({ "role": "user", "content": user_msg }));
+    }
 
     let is_bili = is_bilibili_translate_url(base);
     let mut body = json!({
@@ -2192,9 +2208,11 @@ pub async fn run_vision_stream(
     action: String,
     target_lang: String,
     followup: Option<String>,
+    history: Vec<ChatTurn>,
     conversation_id: Option<String>,
 ) {
     let mut cancel_rx = rt.register_new_cancel_token();
+    let clean_history = sanitize_chat_history(&history);
     let emit = |payload: StreamEventPayload| {
         let _ = app.emit("ai:stream", payload);
     };
@@ -2222,14 +2240,15 @@ pub async fn run_vision_stream(
         return;
     };
 
-    let prompt_text = build_vision_prompt(&action, &target_lang, followup.as_deref());
+    let base_prompt_text = build_vision_prompt(&action, &target_lang, followup.as_deref());
 
     if cfg.backend == BackendKind::OpenAiCompatible {
         match stream_openai_vision(
             &rt.http,
             &cfg,
             &cached_img.data_url,
-            &prompt_text,
+            &base_prompt_text,
+            &clean_history,
             &request_id,
             &app,
             &mut cancel_rx,
@@ -2400,9 +2419,18 @@ pub async fn run_vision_stream(
             "patch_type": 2
         }));
     }
+    let effective_vision_prompt = if need_create && followup.is_some() && !clean_history.is_empty() {
+        format!(
+            "之前的识图对话记录：\n{}\n\n用户追问：{}",
+            format_history_transcript(&clean_history),
+            base_prompt_text
+        )
+    } else {
+        base_prompt_text
+    };
     blocks.push(json!({
         "block_type": 10000,
-        "content": { "text_block": { "text": prompt_text } },
+        "content": { "text_block": { "text": effective_vision_prompt } },
         "block_id": Uuid::new_v4().to_string(),
         "parent_id": "",
         "meta_info": [],
@@ -2631,6 +2659,7 @@ async fn stream_openai_vision(
     cfg: &AppConfig,
     image_data_url: &str,
     prompt_text: &str,
+    history: &[ChatTurn],
     request_id: &str,
     app: &AppHandle,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -2642,16 +2671,48 @@ async fn stream_openai_vision(
         format!("{}/chat/completions", base)
     };
 
-    let body = json!({
-        "model": cfg.openai.model,
-        "stream": true,
-        "messages": [{
+    let mut messages: Vec<Value> = Vec::new();
+    if history.is_empty() {
+        messages.push(json!({
             "role": "user",
             "content": [
                 { "type": "text", "text": prompt_text },
                 { "type": "image_url", "image_url": { "url": image_data_url } }
             ]
-        }]
+        }));
+    } else {
+        let mut attached_image = false;
+        for turn in history {
+            if turn.role == "user" && !attached_image {
+                attached_image = true;
+                messages.push(json!({
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": turn.content },
+                        { "type": "image_url", "image_url": { "url": image_data_url } }
+                    ]
+                }));
+            } else {
+                messages.push(json!({ "role": turn.role, "content": turn.content }));
+            }
+        }
+        if !attached_image {
+            messages.push(json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt_text },
+                    { "type": "image_url", "image_url": { "url": image_data_url } }
+                ]
+            }));
+        } else {
+            messages.push(json!({ "role": "user", "content": prompt_text }));
+        }
+    }
+
+    let body = json!({
+        "model": cfg.openai.model,
+        "stream": true,
+        "messages": messages
     });
 
     let mut headers = HeaderMap::new();

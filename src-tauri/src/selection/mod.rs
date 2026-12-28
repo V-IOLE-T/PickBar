@@ -137,3 +137,50 @@ pub fn has_accessibility_permission() -> bool {
         true
     }
 }
+
+pub fn prompt_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::prompt_accessibility_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn is_system_tcc_dialog_visible() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_system_tcc_dialog_visible()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn present_macos_permission_alert(
+    app: &tauri::AppHandle,
+    title: &str,
+    message: &str,
+    pane_url: &str,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let title_owned = title.to_string();
+        let msg_owned = message.to_string();
+        let url_owned = pane_url.to_string();
+        let _ = app.run_on_main_thread(move || {
+            macos::show_native_permission_alert_on_main_thread(
+                &title_owned,
+                &msg_owned,
+                &url_owned,
+            );
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, title, message, pane_url);
+    }
+}

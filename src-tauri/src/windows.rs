@@ -124,9 +124,19 @@ pub fn resolve_effective_theme(pref: &str) -> &'static str {
     }
 }
 
+static LAST_APPLIED_THEME: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// Apply resolved theme to native window frames (including Windows dark title bar) and broadcast to all WebViews.
 pub fn apply_theme_to_all_windows(app: &AppHandle, pref: &str) -> &'static str {
     let resolved = resolve_effective_theme(pref);
+    {
+        if let Ok(mut last) = LAST_APPLIED_THEME.lock() {
+            if last.as_str() == resolved {
+                return resolved;
+            }
+            *last = resolved.to_string();
+        }
+    }
     let native_theme = if resolved == "dark" {
         Theme::Dark
     } else {
@@ -181,10 +191,11 @@ pub fn position_near_cursor(
             // CGEvent cursor anchor. Never multiply by scale here.
             let (mon_x, mon_y, mon_w, mon_h) = macos_monitor_for_point(cursor_x, cursor_y);
             let margin = 12.0f64;
-            let menu_pad = 26.0f64; // top menu bar / safe inset, in points
+            let top_pad = 28.0f64; // top menu bar / safe inset, in points
+            let bottom_pad = 6.0f64;
             let gap = 14.0f64;
             let max_w = (mon_w as f64 - margin * 2.0).max(1.0);
-            let max_h = (mon_h as f64 - margin - menu_pad * 2.0).max(1.0);
+            let max_h = (mon_h as f64 - top_pad - bottom_pad).max(1.0);
             let w = logical_w.max(1.0).min(max_w);
             let h = logical_h.max(1.0).min(max_h);
 
@@ -195,17 +206,17 @@ pub fn position_near_cursor(
                 cursor_y as f64 + gap
             };
 
-            if prefer_above && y < mon_y as f64 + margin + menu_pad {
+            if prefer_above && y < mon_y as f64 + top_pad {
                 y = cursor_y as f64 + gap;
-            } else if !prefer_above && y + h > (mon_y + mon_h) as f64 - menu_pad {
+            } else if !prefer_above && y + h > (mon_y + mon_h) as f64 - bottom_pad {
                 y = cursor_y as f64 - h - gap;
             }
 
             let min_x = mon_x as f64 + margin;
             let max_x = (mon_x + mon_w) as f64 - w - margin;
             let max_x = max_x.max(min_x);
-            let min_y = mon_y as f64 + margin + menu_pad;
-            let max_y = (mon_y + mon_h) as f64 - h - menu_pad;
+            let min_y = mon_y as f64 + top_pad;
+            let max_y = (mon_y + mon_h) as f64 - h - bottom_pad;
             let max_y = max_y.max(min_y);
 
             x = x.clamp(min_x, max_x);
@@ -334,7 +345,28 @@ pub fn configure_no_activate_window(win: &WebviewWindow) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub fn configure_no_activate_window(win: &WebviewWindow) {
+    use objc2::runtime::AnyObject;
+
+    if let Ok(ns_window) = win.ns_window() {
+        unsafe {
+            let obj = ns_window as *mut AnyObject;
+            if !obj.is_null() {
+                // NSStatusWindowLevel (25) floats above normal & pinned windows without
+                // requiring makeKeyAndOrderFront:.
+                let _: () = objc2::msg_send![obj, setLevel: 25isize];
+                let _: () = objc2::msg_send![obj, setHidesOnDeactivate: false];
+                // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6)
+                let behavior: usize = objc2::msg_send![obj, collectionBehavior];
+                let updated = behavior | (1usize << 0) | (1usize << 4) | (1usize << 6);
+                let _: () = objc2::msg_send![obj, setCollectionBehavior: updated];
+            }
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn configure_no_activate_window(_win: &WebviewWindow) {}
 
 /// Grip rectangle reported by the toolbar webview, in CSS pixels relative to
@@ -476,6 +508,283 @@ pub fn install_toolbar_drag_monitor(_win: &WebviewWindow) {}
 #[cfg(not(target_os = "macos"))]
 pub fn set_toolbar_drag_region(_x: f64, _y: f64, _width: f64, _height: f64) {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResizeEdges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+impl ResizeEdges {
+    pub fn any(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+}
+
+/// Hit-test perimeter resize handles of the undecorated `result` window.
+///
+/// `loc_x`/`loc_y` are in AppKit window coordinates (`(0, 0)` at bottom-left of
+/// the window). Keeps `7.1..13pt` on the right mid-edge unobstructed for the
+/// 6px `.result-body` scrollbar, and keeps `>14pt` clear for header/footer buttons.
+pub(crate) fn hit_test_result_resize_edges(
+    loc_x: f64,
+    loc_y: f64,
+    win_w: f64,
+    win_h: f64,
+) -> ResizeEdges {
+    if win_w <= 28.0 || win_h <= 28.0 {
+        return ResizeEdges {
+            left: false,
+            right: false,
+            top: false,
+            bottom: false,
+        };
+    }
+    let from_left = loc_x;
+    let from_right = win_w - loc_x;
+    let from_bottom = loc_y;
+    let from_top = win_h - loc_y;
+
+    if from_left < -2.0 || from_right < -2.0 || from_bottom < -2.0 || from_top < -2.0 {
+        return ResizeEdges {
+            left: false,
+            right: false,
+            top: false,
+            bottom: false,
+        };
+    }
+
+    let corner_x = from_left <= 14.0 || from_right <= 14.0;
+    let corner_y = from_top <= 13.5 || from_bottom <= 13.5;
+    if corner_x && corner_y {
+        let left = from_left <= 14.0;
+        let right = !left && from_right <= 14.0;
+        let bottom = from_bottom <= 13.5;
+        let top = !bottom && from_top <= 13.5;
+        return ResizeEdges {
+            left,
+            right,
+            top,
+            bottom,
+        };
+    }
+
+    let left = from_left <= 8.0;
+    let right = !left && from_right <= 7.0;
+    let bottom = from_bottom <= 8.0;
+    let top = !bottom && from_top <= 8.0;
+    ResizeEdges {
+        left,
+        right,
+        top,
+        bottom,
+    }
+}
+
+/// Compute the updated Cocoa window frame (bottom-left screen origin, Y grows up)
+/// during an interactive edge/corner drag-resize.
+pub(crate) fn compute_resized_cocoa_frame(
+    start_x: f64,
+    start_y: f64,
+    start_w: f64,
+    start_h: f64,
+    dx: f64,
+    dy: f64,
+    edges: ResizeEdges,
+    min_w: f64,
+    max_w: f64,
+    min_h: f64,
+    max_h: f64,
+    screen_top_limit: Option<f64>,
+) -> (f64, f64, f64, f64) {
+    let mut x = start_x;
+    let mut w = start_w;
+    if edges.right {
+        w = (start_w + dx).clamp(min_w, max_w);
+    } else if edges.left {
+        let fixed_right = start_x + start_w;
+        w = (start_w - dx).clamp(min_w, max_w);
+        x = fixed_right - w;
+    }
+
+    let mut y = start_y;
+    let mut h = start_h;
+    if edges.bottom {
+        let fixed_top = start_y + start_h;
+        h = (start_h - dy).clamp(min_h, max_h);
+        y = fixed_top - h;
+    } else if edges.top {
+        let fixed_bottom = start_y;
+        let mut proposed_top = start_y + start_h + dy;
+        if let Some(max_top) = screen_top_limit {
+            if max_top > fixed_bottom + min_h {
+                proposed_top = proposed_top.min(max_top);
+            }
+        }
+        h = (proposed_top - fixed_bottom).clamp(min_h, max_h);
+        y = fixed_bottom;
+    }
+
+    (x, y, w, h)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct ActiveResultResize {
+    start_mouse: NsPoint,
+    start_frame: NsRect,
+    edges: ResizeEdges,
+    screen_top_limit: Option<f64>,
+}
+
+#[cfg(target_os = "macos")]
+static RESULT_RESIZE_STATE: std::sync::Mutex<Option<ActiveResultResize>> =
+    std::sync::Mutex::new(None);
+
+/// Native macOS 8-direction drag-resize monitor for the undecorated `result` window.
+///
+/// Tauri/tao 0.35 on macOS returns `NotSupportedError` for `startResizeDragging`,
+/// which previously left the CSS `.resize-n`/`.resize-s`/`.resize-se` handles dead
+/// and restricted AppKit outer-border resizing to the Dock `visibleFrame`. Handling
+/// `LeftMouseDown` / `LeftMouseDragged` / `LeftMouseUp` directly on `NSWindow`
+/// allows smooth resizing from all 8 edges & corners across the full screen height.
+#[cfg(target_os = "macos")]
+pub fn install_result_resize_monitor(win: &WebviewWindow) {
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+
+    let Ok(ns_window) = win.ns_window() else {
+        return;
+    };
+    let window_ptr = ns_window as usize;
+
+    let handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+        unsafe {
+            if event.is_null() {
+                return event;
+            }
+            let target = window_ptr as *mut AnyObject;
+            let ev_type: usize = objc2::msg_send![event, type];
+
+            // 1 == NSEventTypeLeftMouseDown
+            if ev_type == 1 {
+                let event_window: *mut AnyObject = objc2::msg_send![event, window];
+                if event_window != target {
+                    return event;
+                }
+                let visible: bool = objc2::msg_send![target, isVisible];
+                if !visible {
+                    return event;
+                }
+                let loc: NsPoint = objc2::msg_send![event, locationInWindow];
+                let frame: NsRect = objc2::msg_send![target, frame];
+                let edges = hit_test_result_resize_edges(
+                    loc.x,
+                    loc.y,
+                    frame.size.width,
+                    frame.size.height,
+                );
+                if !edges.any() {
+                    return event;
+                }
+
+                let start_mouse: NsPoint = objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
+                let screen: *mut AnyObject = objc2::msg_send![target, screen];
+                let screen_top_limit = if !screen.is_null() {
+                    let vis: NsRect = objc2::msg_send![screen, visibleFrame];
+                    Some(vis.origin.y + vis.size.height)
+                } else {
+                    None
+                };
+
+                if let Ok(mut slot) = RESULT_RESIZE_STATE.lock() {
+                    *slot = Some(ActiveResultResize {
+                        start_mouse,
+                        start_frame: frame,
+                        edges,
+                        screen_top_limit,
+                    });
+                }
+
+                let ns_app: *mut AnyObject =
+                    objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+                if !ns_app.is_null() {
+                    let active: bool = objc2::msg_send![ns_app, isActive];
+                    if !active {
+                        let _: () = objc2::msg_send![ns_app, activateIgnoringOtherApps: true];
+                    }
+                }
+                let _: () = objc2::msg_send![target, makeKeyWindow];
+                return std::ptr::null_mut();
+            }
+
+            // 6 == NSEventTypeLeftMouseDragged
+            if ev_type == 6 {
+                let active = RESULT_RESIZE_STATE.lock().ok().and_then(|g| *g);
+                if let Some(st) = active {
+                    let cur_mouse: NsPoint =
+                        objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
+                    let dx = cur_mouse.x - st.start_mouse.x;
+                    let dy = cur_mouse.y - st.start_mouse.y;
+                    let (nx, ny, nw, nh) = compute_resized_cocoa_frame(
+                        st.start_frame.origin.x,
+                        st.start_frame.origin.y,
+                        st.start_frame.size.width,
+                        st.start_frame.size.height,
+                        dx,
+                        dy,
+                        st.edges,
+                        crate::RESULT_MIN_WIDTH,
+                        crate::RESULT_MAX_WIDTH,
+                        crate::RESULT_MIN_HEIGHT,
+                        crate::RESULT_MAX_HEIGHT,
+                        st.screen_top_limit,
+                    );
+                    let next_rect = NsRect {
+                        origin: NsPoint { x: nx, y: ny },
+                        size: NsSize {
+                            width: nw,
+                            height: nh,
+                        },
+                    };
+                    let _: () = objc2::msg_send![target, setFrame: next_rect, display: true];
+                    return std::ptr::null_mut();
+                }
+                return event;
+            }
+
+            // 2 == NSEventTypeLeftMouseUp
+            if ev_type == 2 {
+                let ended = RESULT_RESIZE_STATE
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .is_some();
+                if ended {
+                    return std::ptr::null_mut();
+                }
+            }
+
+            event
+        }
+    });
+
+    unsafe {
+        // LeftMouseDown (1<<1) | LeftMouseUp (1<<2) | LeftMouseDragged (1<<6)
+        let mask: u64 = (1u64 << 1) | (1u64 << 2) | (1u64 << 6);
+        let _monitor: *mut AnyObject = objc2::msg_send![
+            objc2::class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: mask,
+            handler: &*handler
+        ];
+        std::mem::forget(handler);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_result_resize_monitor(_win: &WebviewWindow) {}
+
 #[cfg(target_os = "windows")]
 fn show_without_stealing_focus(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
     use windows::Win32::Foundation::HWND;
@@ -502,7 +811,29 @@ fn show_without_stealing_focus(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn show_without_stealing_focus(win: &WebviewWindow, _x: i32, _y: i32, _w: i32, _h: i32) {
+    use objc2::runtime::AnyObject;
+
+    configure_no_activate_window(win);
+    if let Ok(ns_window) = win.ns_window() {
+        unsafe {
+            let obj = ns_window as *mut AnyObject;
+            if !obj.is_null() {
+                // CRITICAL: Tauri's `win.show()` calls `makeKeyAndOrderFront:`, which
+                // steals keyboard focus from the external app where the user just selected
+                // text (and promotes any pinned PickBar window to keyWindow when the
+                // toolbar later hides, breaking the user's own Cmd+C in the target app).
+                // `orderFrontRegardless` displays the toolbar with zero focus change.
+                let _: () = objc2::msg_send![obj, orderFrontRegardless];
+                return;
+            }
+        }
+    }
+    let _ = win.show();
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn show_without_stealing_focus(win: &WebviewWindow, _x: i32, _y: i32, _w: i32, _h: i32) {
     let _ = win.show();
 }
@@ -520,9 +851,59 @@ fn force_hide_window(win: &WebviewWindow) {
     let _ = win.hide();
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn force_hide_window(win: &WebviewWindow) {
+    use objc2::runtime::AnyObject;
+
+    if let Ok(ns_window) = win.ns_window() {
+        unsafe {
+            let obj = ns_window as *mut AnyObject;
+            if !obj.is_null() {
+                let null_sender: *mut AnyObject = std::ptr::null_mut();
+                let _: () = objc2::msg_send![obj, orderOut: null_sender];
+                return;
+            }
+        }
+    }
+    let _ = win.hide();
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn force_hide_window(win: &WebviewWindow) {
     let _ = win.hide();
+}
+
+/// When the user clicks outside PickBar while a pinned Result / Quick Input window
+/// is visible on screen, explicitly yield PickBar's keyWindow & app-active state
+/// so subsequent Cmd+C / keyboard shortcuts go 100% to the external app.
+pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
+    let _ = app.emit("result:blur-inputs", ());
+    #[cfg(target_os = "macos")]
+    {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || unsafe {
+            use objc2::runtime::AnyObject;
+            if let Some(res_win) = app_handle.get_webview_window("result") {
+                if let Ok(ns_win) = res_win.ns_window() {
+                    let obj = ns_win as *mut AnyObject;
+                    if !obj.is_null() {
+                        let is_key: bool = objc2::msg_send![obj, isKeyWindow];
+                        if is_key {
+                            let _: () = objc2::msg_send![obj, resignKeyWindow];
+                        }
+                    }
+                }
+            }
+            let ns_app: *mut AnyObject =
+                objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+            if !ns_app.is_null() {
+                let active: bool = objc2::msg_send![ns_app, isActive];
+                if active {
+                    let _: () = objc2::msg_send![ns_app, deactivate];
+                }
+            }
+        });
+    }
 }
 
 pub fn hide_toolbar(app: &AppHandle) {
@@ -683,15 +1064,16 @@ pub fn position_center_active_monitor(
                 });
 
             let margin = 12.0f64;
-            let menu_pad = 26.0f64;
+            let top_pad = 28.0f64;
+            let bottom_pad = 6.0f64;
             let max_w = (mw as f64 - margin * 2.0).max(1.0);
-            let max_h = (mh as f64 - margin - menu_pad * 2.0).max(1.0);
+            let max_h = (mh as f64 - top_pad - bottom_pad).max(1.0);
             let w = logical_w.max(1.0).min(max_w);
             let h = logical_h.max(1.0).min(max_h);
             let min_x = mx as f64 + margin;
             let max_x = (mx as f64 + mw as f64 - w - margin).max(min_x);
-            let min_y = my as f64 + margin + menu_pad;
-            let max_y = (my as f64 + mh as f64 - h - menu_pad).max(min_y);
+            let min_y = my as f64 + top_pad;
+            let max_y = (my as f64 + mh as f64 - h - bottom_pad).max(min_y);
             let x = (mx as f64 + (mw as f64 - w) / 2.0).clamp(min_x, max_x);
             let y = (my as f64 + (mh as f64 - h) * 0.36).clamp(min_y, max_y);
 
@@ -918,4 +1300,104 @@ pub fn reveal_capture_window(app: &AppHandle) {
         }
         let _ = win.set_focus();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_tests_all_eight_resize_zones_without_blocking_scrollbar_or_buttons() {
+        let (w, h) = (500.0, 440.0);
+
+        // Bottom-right `.resize-se` visual grip at (w - 11, 11)
+        assert_eq!(
+            hit_test_result_resize_edges(w - 11.0, 11.0, w, h),
+            ResizeEdges {
+                left: false,
+                right: true,
+                top: false,
+                bottom: true,
+            }
+        );
+
+        // Top edge (`North`) & bottom edge (`South`)
+        assert_eq!(
+            hit_test_result_resize_edges(250.0, h - 5.0, w, h),
+            ResizeEdges {
+                left: false,
+                right: false,
+                top: true,
+                bottom: false,
+            }
+        );
+        assert_eq!(
+            hit_test_result_resize_edges(250.0, 5.0, w, h),
+            ResizeEdges {
+                left: false,
+                right: false,
+                top: false,
+                bottom: true,
+            }
+        );
+
+        // `.result-body` right scrollbar sits at 7..13pt from right edge -> must NOT be intercepted
+        assert!(!hit_test_result_resize_edges(w - 9.5, 220.0, w, h).any());
+
+        // Top-right `X` close button sits around (w - 24, h - 22) -> must NOT be intercepted
+        assert!(!hit_test_result_resize_edges(w - 24.0, h - 22.0, w, h).any());
+
+        // Bottom-right footer `复制` button sits around (w - 36, 22) -> must NOT be intercepted
+        assert!(!hit_test_result_resize_edges(w - 36.0, 22.0, w, h).any());
+    }
+
+    #[test]
+    fn cocoa_resize_expands_freely_past_1000pt_and_keeps_opposite_edge_fixed() {
+        // Dragging bottom edge downward by 1100pt (dy = -1100 in Cocoa Y-up space):
+        // top edge (y + h = 1600) stays fixed while height expands to 1540pt (> old 1000pt cap).
+        let (nx, ny, nw, nh) = compute_resized_cocoa_frame(
+            80.0,
+            1160.0,
+            500.0,
+            440.0,
+            0.0,
+            -1100.0,
+            ResizeEdges {
+                left: false,
+                right: false,
+                top: false,
+                bottom: true,
+            },
+            crate::RESULT_MIN_WIDTH,
+            crate::RESULT_MAX_WIDTH,
+            crate::RESULT_MIN_HEIGHT,
+            crate::RESULT_MAX_HEIGHT,
+            Some(1660.0),
+        );
+        assert_eq!((nx, nw, nh), (80.0, 500.0, 1540.0));
+        assert_eq!(ny + nh, 1600.0);
+
+        // Dragging top edge upward respects menu bar ceiling (`screen_top_limit`) while keeping bottom fixed.
+        let (_nx2, ny2, _nw2, nh2) = compute_resized_cocoa_frame(
+            80.0,
+            100.0,
+            500.0,
+            440.0,
+            0.0,
+            2000.0,
+            ResizeEdges {
+                left: false,
+                right: false,
+                top: true,
+                bottom: false,
+            },
+            crate::RESULT_MIN_WIDTH,
+            crate::RESULT_MAX_WIDTH,
+            crate::RESULT_MIN_HEIGHT,
+            crate::RESULT_MAX_HEIGHT,
+            Some(1412.0),
+        );
+        assert_eq!(ny2, 100.0);
+        assert_eq!(nh2, 1312.0);
+    }
 }

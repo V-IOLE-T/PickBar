@@ -1,5 +1,13 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurn {
+    pub role: String, // "user" | "assistant"
+    pub content: String,
+}
 
 /// Offline fast detection: does the text contain primarily CJK characters?
 pub fn is_mostly_chinese(text: &str) -> bool {
@@ -69,12 +77,53 @@ pub fn target_language_label(code: &str) -> &'static str {
 pub struct BuiltPrompt {
     pub system: String,
     pub user: String,
+    /// Structured prior turns for OpenAI-compatible multi-turn `/chat/completions`.
+    pub history: Vec<ChatTurn>,
+    /// Flattened transcript + current question used when no server-side `conversation_id`
+    /// exists yet (e.g. following up after a 0ms local cache hit or history reload).
+    pub stateless_followup_user: Option<String>,
     /// Concise native command used with Doubao `chat_ability` (e.g. "翻译为中文（简体）", "解释", "总结").
     pub native_cmd: Option<String>,
     /// When set on Doubao, attaches the captured native `chat_ability` hint for fastest streaming.
     pub ability_type: Option<i32>,
     pub ability_param: Option<String>,
     pub reference_text: Option<String>,
+}
+
+pub fn sanitize_chat_history(raw: &[ChatTurn]) -> Vec<ChatTurn> {
+    let mut cleaned: Vec<ChatTurn> = raw
+        .iter()
+        .filter_map(|t| {
+            let role = match t.role.as_str() {
+                "assistant" => "assistant",
+                "user" => "user",
+                _ => return None,
+            };
+            let content = t.content.trim();
+            if content.is_empty() {
+                return None;
+            }
+            let capped: String = content.chars().take(3000).collect();
+            Some(ChatTurn {
+                role: role.to_string(),
+                content: capped,
+            })
+        })
+        .collect();
+    if cleaned.len() > 12 {
+        let drop_n = cleaned.len() - 12;
+        cleaned.drain(0..drop_n);
+    }
+    cleaned
+}
+
+pub fn format_history_transcript(turns: &[ChatTurn]) -> String {
+    let mut lines = Vec::with_capacity(turns.len());
+    for t in turns {
+        let label = if t.role == "assistant" { "助手" } else { "用户" };
+        lines.push(format!("{}：{}", label, t.content.trim()));
+    }
+    lines.join("\n\n")
 }
 
 /// Build clean, direct, zero-chatter prompts for PickBar actions.
@@ -86,14 +135,34 @@ pub fn build_action_prompt(
     text: &str,
     target_lang: &str,
     followup: Option<&str>,
+    history: &[ChatTurn],
     custom_prompt: Option<&str>,
 ) -> BuiltPrompt {
     let trimmed = text.trim();
 
     if let Some(q) = followup.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_history = sanitize_chat_history(history);
+        let stateless = if clean_history.is_empty() {
+            format!("针对以下文本：\n「{}」\n\n用户追问：{}", trimmed, q)
+        } else {
+            format!(
+                "针对以下文本：\n「{}」\n\n之前的对话记录：\n{}\n\n用户追问：{}",
+                trimmed,
+                format_history_transcript(&clean_history),
+                q
+            )
+        };
+        let user_for_active_conv = if clean_history.is_empty() {
+            stateless.clone()
+        } else {
+            q.to_string()
+        };
         return BuiltPrompt {
-            system: "你是轻划 AI 助手，回答简洁、准确、重点清晰。".to_string(),
-            user: format!("针对以下文本：\n「{}」\n\n用户追问：{}", trimmed, q),
+            system: "你是轻划 AI 助手，请结合原文与已有对话上下文，简洁、准确、重点清晰地回答用户的追问。"
+                .to_string(),
+            user: user_for_active_conv,
+            history: clean_history,
+            stateless_followup_user: Some(stateless),
             native_cmd: None,
             ability_type: None,
             ability_param: None,
@@ -113,6 +182,8 @@ pub fn build_action_prompt(
             system: "你是轻划 AI 助手，请严格按用户要求处理给定文本，输出清晰、准确、简洁。"
                 .to_string(),
             user,
+            history: Vec::new(),
+            stateless_followup_user: None,
             native_cmd: None,
             ability_type: None,
             ability_param: None,
@@ -135,6 +206,8 @@ pub fn build_action_prompt(
 - **例句**：1句简短地道英文例句 + 中文译文",
                         trimmed, trimmed
                     ),
+                    history: Vec::new(),
+                    stateless_followup_user: None,
                     native_cmd: Some(native_translate_cmd),
                     ability_type: Some(101),
                     ability_param: Some(
@@ -157,6 +230,8 @@ pub fn build_action_prompt(
                         lang_name
                     ),
                     user: format!("翻译为{}：\n{}", lang_name, trimmed),
+                    history: Vec::new(),
+                    stateless_followup_user: None,
                     native_cmd: Some(native_translate_cmd),
                     ability_type: Some(101),
                     ability_param: Some(
@@ -177,6 +252,8 @@ pub fn build_action_prompt(
         "explain" => BuiltPrompt {
             system: "你是精准高效的知识解释助手。用清晰通俗的中文解释概念、术语、代码或句子的核心含义，条目简明，避免啰嗦。".to_string(),
             user: format!("请简明解释以下内容的核心含义与背景：\n{}", trimmed),
+            history: Vec::new(),
+            stateless_followup_user: None,
             native_cmd: Some("解释".to_string()),
             ability_type: Some(103),
             ability_param: Some(
@@ -192,6 +269,8 @@ pub fn build_action_prompt(
         "summarize" => BuiltPrompt {
             system: "你是精炼的文本总结助手。用 2~5 条简短要点提炼核心信息，保留关键结论与数据，不废话。".to_string(),
             user: format!("请提炼以下内容的核心要点：\n{}", trimmed),
+            history: Vec::new(),
+            stateless_followup_user: None,
             native_cmd: Some("总结".to_string()),
             ability_type: Some(107),
             ability_param: Some(
@@ -208,6 +287,8 @@ pub fn build_action_prompt(
         "search" => BuiltPrompt {
             system: "你是高效的 AI 搜索与知识检索助手。直接围绕用户选中的关键词或问题，给出最新、准确、条理清晰的要点解答。".to_string(),
             user: format!("搜索并简明解答：\n{}", trimmed),
+            history: Vec::new(),
+            stateless_followup_user: None,
             native_cmd: Some("搜索一下".to_string()),
             ability_type: Some(4),
             ability_param: Some(
@@ -223,6 +304,8 @@ pub fn build_action_prompt(
         "polish" => BuiltPrompt {
             system: "你是文字润色助手。在不改变原意的前提下，让表达更自然、流畅、专业、简洁。保持原语言，只输出润色后的文本本身，不要附带说明。".to_string(),
             user: format!("请润色以下文本（直接给出润色结果）：\n{}", trimmed),
+            history: Vec::new(),
+            stateless_followup_user: None,
             native_cmd: None,
             ability_type: None,
             ability_param: None,
@@ -231,6 +314,8 @@ pub fn build_action_prompt(
         _ => BuiltPrompt {
             system: "你是简洁高效的 AI 划词助手。".to_string(),
             user: trimmed.to_string(),
+            history: Vec::new(),
+            stateless_followup_user: None,
             native_cmd: None,
             ability_type: None,
             ability_param: None,
@@ -291,15 +376,24 @@ pub fn build_doubao_completion_payload(
         }
     }
 
+    let effective_user = if need_create {
+        prompt
+            .stateless_followup_user
+            .as_deref()
+            .unwrap_or(&prompt.user)
+    } else {
+        &prompt.user
+    };
+
     let full_text = if using_native {
         prompt
             .native_cmd
             .clone()
-            .unwrap_or_else(|| prompt.user.clone())
-    } else if prompt.system.is_empty() {
-        prompt.user.clone()
+            .unwrap_or_else(|| effective_user.to_string())
+    } else if prompt.system.is_empty() || !need_create {
+        effective_user.to_string()
     } else {
-        format!("{}\n\n{}", prompt.system, prompt.user)
+        format!("{}\n\n{}", prompt.system, effective_user)
     };
 
     content_blocks.push(json!({
@@ -371,6 +465,7 @@ mod tests {
             "Serendipity happens unexpectedly.",
             "zh",
             None,
+            &[],
             Some("请将以下内容翻译为{lang}，并分析句子结构与重点词汇：\n{text}"),
         );
         assert!(p.ability_type.is_none());
@@ -388,6 +483,7 @@ mod tests {
             "Hello world",
             "zh",
             None,
+            &[],
             Some("翻译为{lang}并标出重点词"),
         );
         assert_eq!(p.user, "翻译为中文（简体）并标出重点词\n\nHello world");
@@ -396,7 +492,7 @@ mod tests {
 
     #[test]
     fn ignores_blank_custom_prompt_and_keeps_builtin_default() {
-        let p = build_action_prompt("translate", "Hello world", "zh", None, Some("   \n\t "));
+        let p = build_action_prompt("translate", "Hello world", "zh", None, &[], Some("   \n\t "));
         assert_eq!(p.ability_type, Some(101));
     }
 
@@ -407,8 +503,36 @@ mod tests {
             "Hello world",
             "zh",
             Some("再举两个例句"),
+            &[],
             Some("翻译为{lang}：{text}"),
         );
         assert!(p.user.contains("用户追问：再举两个例句"));
+    }
+
+    #[test]
+    fn followup_preserves_multi_turn_history_for_stateless_and_active_sessions() {
+        let prior = vec![
+            ChatTurn {
+                role: "user".to_string(),
+                content: "请解释原文".to_string(),
+            },
+            ChatTurn {
+                role: "assistant".to_string(),
+                content: "这是软阈值函数。".to_string(),
+            },
+        ];
+        let p = build_action_prompt(
+            "explain",
+            "Soft(a, theta)",
+            "zh",
+            Some("它和硬阈值有什么区别？"),
+            &prior,
+            None,
+        );
+        assert_eq!(p.history.len(), 2);
+        assert_eq!(p.user, "它和硬阈值有什么区别？");
+        let stateless = p.stateless_followup_user.as_deref().unwrap();
+        assert!(stateless.contains("这是软阈值函数。"));
+        assert!(stateless.contains("用户追问：它和硬阈值有什么区别？"));
     }
 }
