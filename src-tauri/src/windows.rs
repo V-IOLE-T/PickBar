@@ -6,15 +6,6 @@ use tauri::{LogicalPosition, LogicalSize};
 #[cfg(not(target_os = "macos"))]
 use tauri::{PhysicalPosition, PhysicalSize};
 
-/// Suppress `WindowEvent::Resized` persistence briefly around programmatic window
-/// positioning/sizing so asynchronous OS DPI/layout resize notifications never
-/// overwrite the user's saved dimensions (or lock in default sizes).
-fn suppress_programmatic_result_resize(app: &AppHandle, logical_w: f64, logical_h: f64) {
-    let st = app.state::<crate::AppState>();
-    *st.ignore_result_resize_until.lock().unwrap() =
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
-    *st.last_result_logical_size.lock().unwrap() = (logical_w.round(), logical_h.round());
-}
 
 /// Global display bounds expressed in LOGICAL POINTS, in the same coordinate
 /// space as `CGEventGetLocation` (main display top-left = origin, Y grows down,
@@ -231,9 +222,6 @@ pub fn position_near_cursor(
             // first lets Tauri update the window's scale factor to the target
             // monitor so the following logical resize produces a viewport
             // that exactly matches the window frame on every display.
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, w, h);
-            }
             set_macos_window_frame_sync(&win, x, y, w, h);
             let _ = win.set_position(LogicalPosition::new(x, y));
             let _ = win.set_size(LogicalSize::new(w, h));
@@ -247,9 +235,6 @@ pub fn position_near_cursor(
             if label == "toolbar" {
                 TOOLBAR_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
                 emit_current_toolbar_cursor(&app_handle, &win);
-            }
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, w, h);
             }
         }
 
@@ -308,11 +293,6 @@ pub fn position_near_cursor(
             x = x.clamp(min_x, max_x);
             y = y.clamp(min_y, max_y);
 
-            let eff_logical_w = phys_w as f64 / scale;
-            let eff_logical_h = phys_h as f64 / scale;
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, eff_logical_w, eff_logical_h);
-            }
             let _ = win.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
             let _ = win.set_position(PhysicalPosition::new(x, y));
 
@@ -321,9 +301,6 @@ pub fn position_near_cursor(
                 let _ = win.set_focus();
             } else {
                 show_without_stealing_focus(&win, x, y, phys_w, phys_h);
-            }
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, eff_logical_w, eff_logical_h);
             }
         }
     });
@@ -768,6 +745,59 @@ pub(crate) fn compute_resized_cocoa_frame(
     (x, y, w, h)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResultDragRegions {
+    pub header: [f64; 4],
+    pub excluded: Vec<[f64; 4]>,
+}
+
+/// Hit-test whether viewport point `(vx, vy)` (CSS pixels, top-left origin) lies
+/// inside `.result-header` without touching any interactive header control.
+pub(crate) fn hit_test_result_drag_region(vx: f64, vy: f64, regions: &ResultDragRegions) -> bool {
+    let [hx, hy, hw, hh] = regions.header;
+    if hw <= 0.0 || hh <= 0.0 {
+        return false;
+    }
+    if vx < hx || vx > hx + hw || vy < hy || vy > hy + hh {
+        return false;
+    }
+    let pad = 1.0;
+    for &[ex, ey, ew, eh] in &regions.excluded {
+        if ew <= 0.0 || eh <= 0.0 {
+            continue;
+        }
+        if vx >= ex - pad && vx <= ex + ew + pad && vy >= ey - pad && vy <= ey + eh + pad {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute the updated Cocoa window origin during a header drag, keeping the
+/// exact cursor-to-window offset fixed from `LeftMouseDown` with zero jump.
+pub(crate) fn compute_dragged_cocoa_origin(
+    start_x: f64,
+    start_y: f64,
+    dx: f64,
+    dy: f64,
+) -> (f64, f64) {
+    (start_x + dx, start_y + dy)
+}
+
+#[cfg(target_os = "macos")]
+static RESULT_DRAG_REGIONS: std::sync::Mutex<Option<ResultDragRegions>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub fn set_result_drag_regions(header: [f64; 4], excluded: Vec<[f64; 4]>) {
+    if let Ok(mut slot) = RESULT_DRAG_REGIONS.lock() {
+        *slot = Some(ResultDragRegions { header, excluded });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_result_drag_regions(_header: [f64; 4], _excluded: Vec<[f64; 4]>) {}
+
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct ActiveResultResize {
@@ -778,16 +808,31 @@ struct ActiveResultResize {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct ActiveResultDrag {
+    start_mouse: NsPoint,
+    start_origin: NsPoint,
+}
+
+#[cfg(target_os = "macos")]
 static RESULT_RESIZE_STATE: std::sync::Mutex<Option<ActiveResultResize>> =
     std::sync::Mutex::new(None);
 
-/// Native macOS 8-direction drag-resize monitor for the undecorated `result` window.
+#[cfg(target_os = "macos")]
+static RESULT_DRAG_STATE: std::sync::Mutex<Option<ActiveResultDrag>> =
+    std::sync::Mutex::new(None);
+
+/// Native macOS 8-direction drag-resize AND zero-jump header-drag monitor for
+/// the undecorated `result` window.
 ///
-/// Tauri/tao 0.35 on macOS returns `NotSupportedError` for `startResizeDragging`,
-/// which previously left the CSS `.resize-n`/`.resize-s`/`.resize-se` handles dead
-/// and restricted AppKit outer-border resizing to the Dock `visibleFrame`. Handling
-/// `LeftMouseDown` / `LeftMouseDragged` / `LeftMouseUp` directly on `NSWindow`
-/// allows smooth resizing from all 8 edges & corners across the full screen height.
+/// 1. Tauri/tao 0.35 on macOS returns `NotSupportedError` for `startResizeDragging`,
+///    so handling perimeter `LeftMouseDown`/`LeftMouseDragged`/`LeftMouseUp` directly
+///    on `NSWindow` enables smooth 8-direction resizing across full screen height.
+/// 2. Tauri's async JS `data-tauri-drag-region` invokes `performWindowDragWithEvent:`
+///    after an IPC round-trip; when PickBar was unfocused, `[NSApp currentEvent]` is
+///    stale/mismatched and snaps the window's top-left corner to the cursor (jumping
+///    the popover to the bottom-right). Tracking `start_mouse` + `start_origin` in
+///    this synchronous local monitor keeps the clicked point 1:1 locked to the cursor.
 #[cfg(target_os = "macos")]
 pub fn install_result_resize_monitor(win: &WebviewWindow) {
     use block2::RcBlock;
@@ -808,6 +853,12 @@ pub fn install_result_resize_monitor(win: &WebviewWindow) {
 
             // 1 == NSEventTypeLeftMouseDown
             if ev_type == 1 {
+                if let Ok(mut slot) = RESULT_RESIZE_STATE.lock() {
+                    *slot = None;
+                }
+                if let Ok(mut slot) = RESULT_DRAG_STATE.lock() {
+                    *slot = None;
+                }
                 let event_window: *mut AnyObject = objc2::msg_send![event, window];
                 if event_window != target {
                     return event;
@@ -824,25 +875,56 @@ pub fn install_result_resize_monitor(win: &WebviewWindow) {
                     frame.size.width,
                     frame.size.height,
                 );
-                if !edges.any() {
+                if edges.any() {
+                    let start_mouse: NsPoint =
+                        objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
+                    let screen: *mut AnyObject = objc2::msg_send![target, screen];
+                    let screen_top_limit = if !screen.is_null() {
+                        let vis: NsRect = objc2::msg_send![screen, visibleFrame];
+                        Some(vis.origin.y + vis.size.height)
+                    } else {
+                        None
+                    };
+
+                    if let Ok(mut slot) = RESULT_RESIZE_STATE.lock() {
+                        *slot = Some(ActiveResultResize {
+                            start_mouse,
+                            start_frame: frame,
+                            edges,
+                            screen_top_limit,
+                        });
+                    }
+
+                    let ns_app: *mut AnyObject =
+                        objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+                    if !ns_app.is_null() {
+                        let active: bool = objc2::msg_send![ns_app, isActive];
+                        if !active {
+                            let _: () =
+                                objc2::msg_send![ns_app, activateIgnoringOtherApps: true];
+                        }
+                    }
+                    let _: () = objc2::msg_send![target, makeKeyWindow];
+                    return std::ptr::null_mut();
+                }
+
+                let vx = loc.x;
+                let vy = frame.size.height - loc.y;
+                let in_header_drag = RESULT_DRAG_REGIONS
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|r| hit_test_result_drag_region(vx, vy, r)))
+                    .unwrap_or(false);
+                if !in_header_drag {
                     return event;
                 }
 
-                let start_mouse: NsPoint = objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
-                let screen: *mut AnyObject = objc2::msg_send![target, screen];
-                let screen_top_limit = if !screen.is_null() {
-                    let vis: NsRect = objc2::msg_send![screen, visibleFrame];
-                    Some(vis.origin.y + vis.size.height)
-                } else {
-                    None
-                };
-
-                if let Ok(mut slot) = RESULT_RESIZE_STATE.lock() {
-                    *slot = Some(ActiveResultResize {
+                let start_mouse: NsPoint =
+                    objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
+                if let Ok(mut slot) = RESULT_DRAG_STATE.lock() {
+                    *slot = Some(ActiveResultDrag {
                         start_mouse,
-                        start_frame: frame,
-                        edges,
-                        screen_top_limit,
+                        start_origin: frame.origin,
                     });
                 }
 
@@ -860,8 +942,8 @@ pub fn install_result_resize_monitor(win: &WebviewWindow) {
 
             // 6 == NSEventTypeLeftMouseDragged
             if ev_type == 6 {
-                let active = RESULT_RESIZE_STATE.lock().ok().and_then(|g| *g);
-                if let Some(st) = active {
+                let active_resize = RESULT_RESIZE_STATE.lock().ok().and_then(|g| *g);
+                if let Some(st) = active_resize {
                     let cur_mouse: NsPoint =
                         objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
                     let dx = cur_mouse.x - st.start_mouse.x;
@@ -890,17 +972,36 @@ pub fn install_result_resize_monitor(win: &WebviewWindow) {
                     let _: () = objc2::msg_send![target, setFrame: next_rect, display: true];
                     return std::ptr::null_mut();
                 }
+
+                let active_drag = RESULT_DRAG_STATE.lock().ok().and_then(|g| *g);
+                if let Some(st) = active_drag {
+                    let cur_mouse: NsPoint =
+                        objc2::msg_send![objc2::class!(NSEvent), mouseLocation];
+                    let (nx, ny) = compute_dragged_cocoa_origin(
+                        st.start_origin.x,
+                        st.start_origin.y,
+                        cur_mouse.x - st.start_mouse.x,
+                        cur_mouse.y - st.start_mouse.y,
+                    );
+                    let _: () = objc2::msg_send![target, setFrameOrigin: NsPoint { x: nx, y: ny }];
+                    return std::ptr::null_mut();
+                }
                 return event;
             }
 
             // 2 == NSEventTypeLeftMouseUp
             if ev_type == 2 {
-                let ended = RESULT_RESIZE_STATE
+                let ended_resize = RESULT_RESIZE_STATE
                     .lock()
                     .ok()
                     .and_then(|mut g| g.take())
                     .is_some();
-                if ended {
+                let ended_drag = RESULT_DRAG_STATE
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .is_some();
+                if ended_resize || ended_drag {
                     return std::ptr::null_mut();
                 }
             }
@@ -1012,14 +1113,13 @@ fn force_hide_window(win: &WebviewWindow) {
     let _ = win.hide();
 }
 
-/// When the user clicks outside PickBar while a pinned Result / Quick Input window
-/// is visible on screen, explicitly yield PickBar's keyWindow & app-active state
-/// so subsequent Cmd+C / keyboard shortcuts go 100% to the external app.
-pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
+/// Relinquish PickBar's keyWindow & app-active state and optionally reactivate
+/// a specific external application PID (used both on outside clicks and before
+/// in-place replacement paste so Cmd+V always lands in the original source app).
+pub fn yield_focus_to_pid(app: &AppHandle, target_pid: Option<i32>) {
     let _ = app.emit("result:blur-inputs", ());
     #[cfg(target_os = "macos")]
     {
-        let target_pid = crate::selection::external_pid_at_last_outside_click();
         let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || unsafe {
             use objc2::runtime::AnyObject;
@@ -1036,39 +1136,52 @@ pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
             }
             let ns_app: *mut AnyObject =
                 objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
-            if !ns_app.is_null() {
-                let active: bool = objc2::msg_send![ns_app, isActive];
-                if active {
-                    if let Some(pid) = target_pid {
-                        if pid > 0 && pid != (std::process::id() as i32) {
-                            let target_app: *mut AnyObject = objc2::msg_send![
-                                objc2::class!(NSRunningApplication),
-                                runningApplicationWithProcessIdentifier: pid
+            if let Some(pid) = target_pid {
+                if pid > 0 && pid != (std::process::id() as i32) {
+                    let target_app: *mut AnyObject = objc2::msg_send![
+                        objc2::class!(NSRunningApplication),
+                        runningApplicationWithProcessIdentifier: pid
+                    ];
+                    if !target_app.is_null() {
+                        if !ns_app.is_null() {
+                            let can_yield: bool = objc2::msg_send![
+                                ns_app,
+                                respondsToSelector: objc2::sel!(yieldActivationToApplication:)
                             ];
-                            if !target_app.is_null() {
-                                let can_yield: bool = objc2::msg_send![
+                            if can_yield {
+                                let _: () = objc2::msg_send![
                                     ns_app,
-                                    respondsToSelector: objc2::sel!(yieldActivationToApplication:)
-                                ];
-                                if can_yield {
-                                    let _: () = objc2::msg_send![
-                                        ns_app,
-                                        yieldActivationToApplication: target_app
-                                    ];
-                                }
-                                // NSApplicationActivateIgnoringOtherApps == 1 << 1 (2usize)
-                                let _: bool = objc2::msg_send![
-                                    target_app,
-                                    activateWithOptions: 2usize
+                                    yieldActivationToApplication: target_app
                                 ];
                             }
                         }
+                        // NSApplicationActivateIgnoringOtherApps == 1 << 1 (2usize)
+                        let _: bool = objc2::msg_send![
+                            target_app,
+                            activateWithOptions: 2usize
+                        ];
                     }
+                }
+            }
+            if !ns_app.is_null() {
+                let active: bool = objc2::msg_send![ns_app, isActive];
+                if active {
                     let _: () = objc2::msg_send![ns_app, deactivate];
                 }
             }
         });
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_pid;
+    }
+}
+
+/// When the user clicks outside PickBar while a pinned Result / Quick Input window
+/// is visible on screen, explicitly yield PickBar's keyWindow & app-active state
+/// so subsequent Cmd+C / keyboard shortcuts go 100% to the external app.
+pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
+    yield_focus_to_pid(app, crate::selection::external_pid_at_last_outside_click());
 }
 
 pub fn hide_toolbar(app: &AppHandle) {
@@ -1251,16 +1364,11 @@ pub fn position_center_active_monitor(
             let x = (mx as f64 + (mw as f64 - w) / 2.0).clamp(min_x, max_x);
             let y = (my as f64 + (mh as f64 - h) * 0.36).clamp(min_y, max_y);
 
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, w, h);
-            }
+            set_macos_window_frame_sync(&win, x, y, w, h);
             let _ = win.set_position(LogicalPosition::new(x, y));
             let _ = win.set_size(LogicalSize::new(w, h));
             let _ = win.show();
             let _ = win.set_focus();
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, w, h);
-            }
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1319,18 +1427,10 @@ pub fn position_center_active_monitor(
             let x = (mon_x + (mon_w - phys_w) / 2).clamp(min_x, max_x);
             let y = (mon_y + ((mon_h - phys_h) as f64 * 0.36).round() as i32).clamp(min_y, max_y);
 
-            let eff_logical_w = phys_w as f64 / scale;
-            let eff_logical_h = phys_h as f64 / scale;
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, eff_logical_w, eff_logical_h);
-            }
             let _ = win.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
             let _ = win.set_position(PhysicalPosition::new(x, y));
             let _ = win.show();
             let _ = win.set_focus();
-            if label == "result" {
-                suppress_programmatic_result_resize(&app_handle, eff_logical_w, eff_logical_h);
-            }
         }
     });
 }
@@ -1573,5 +1673,33 @@ mod tests {
         );
         assert_eq!(ny2, 100.0);
         assert_eq!(nh2, 1312.0);
+    }
+
+    #[test]
+    fn result_header_drag_hit_tests_empty_bar_and_preserves_cursor_offset() {
+        let regions = ResultDragRegions {
+            header: [6.0, 6.0, 468.0, 40.0],
+            excluded: vec![
+                [18.0, 14.0, 42.0, 25.0],
+                [390.0, 13.0, 26.0, 26.0],
+                [420.0, 13.0, 26.0, 26.0],
+            ],
+        };
+
+        assert!(hit_test_result_drag_region(240.0, 20.0, &regions));
+        assert!(hit_test_result_drag_region(240.0, 10.0, &regions));
+
+        assert!(!hit_test_result_drag_region(30.0, 24.0, &regions));
+        assert!(!hit_test_result_drag_region(402.0, 24.0, &regions));
+        assert!(!hit_test_result_drag_region(240.0, 120.0, &regions));
+
+        assert_eq!(
+            compute_dragged_cocoa_origin(320.0, 410.0, 0.0, 0.0),
+            (320.0, 410.0)
+        );
+        assert_eq!(
+            compute_dragged_cocoa_origin(320.0, 410.0, -45.5, 22.0),
+            (274.5, 432.0)
+        );
     }
 }

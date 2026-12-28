@@ -37,6 +37,8 @@ import {
   applyResolvedTheme
 } from '../types'
 
+const IS_MAC = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent)
+
 const TEXT_TABS = [
   { id: 'translate', label: '翻译' },
   { id: 'explain', label: '解释' },
@@ -124,6 +126,7 @@ export function ResultView() {
   const activeReqRef = useRef<string>('')
   const pendingFollowupRef = useRef<PendingFollowupMeta | null>(null)
   const stickToBottomRef = useRef<boolean>(true)
+  const headerRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const historyOpenRef = useRef(false)
@@ -394,6 +397,49 @@ export function ResultView() {
   const isInput = session?.mode === 'input'
   const tabs = isVision ? VISION_TABS : TEXT_TABS
   const showLangSelect = session?.action === 'translate' || session?.action === 'ocr_translate'
+  const isMultiTurn = turns.length > 1
+
+  // Report the header rect and all interactive controls inside it to the macOS
+  // native drag monitor so unfocused clicks drag smoothly without jumping.
+  useEffect(() => {
+    if (!IS_MAC) return
+    const headerEl = headerRef.current
+    if (!headerEl) return
+
+    let rafId = 0
+    const report = () => {
+      const hr = headerEl.getBoundingClientRect()
+      if (hr.width <= 0 || hr.height <= 0) return
+      const excluded: [number, number, number, number][] = []
+      headerEl
+        .querySelectorAll('button, select, input, a, [role="button"]')
+        .forEach((node) => {
+          const r = node.getBoundingClientRect()
+          if (r.width > 0 && r.height > 0) {
+            excluded.push([r.left, r.top, r.width, r.height])
+          }
+        })
+      void invoke('set_result_drag_regions', {
+        header: [hr.left, hr.top, hr.width, hr.height],
+        excluded
+      })
+    }
+
+    const schedule = () => {
+      cancelAnimationFrame(rafId)
+      rafId = requestAnimationFrame(report)
+    }
+
+    schedule()
+    const ro = new ResizeObserver(schedule)
+    ro.observe(headerEl)
+    window.addEventListener('resize', schedule)
+    return () => {
+      cancelAnimationFrame(rafId)
+      ro.disconnect()
+      window.removeEventListener('resize', schedule)
+    }
+  }, [session?.action, session?.mode, isMultiTurn, historyOpen, showLangSelect, pinned])
 
   const buildPriorHistory = (upToIndex?: number): ChatTurn[] => {
     const slice = typeof upToIndex === 'number' ? turns.slice(0, upToIndex) : turns
@@ -648,7 +694,6 @@ export function ResultView() {
     </div>
   )
 
-  const isMultiTurn = turns.length > 1
   const singleTurn = turns.length === 1 ? turns[0] : null
   const showFollowupBar = !isInput || turns.length > 0
 
@@ -656,7 +701,11 @@ export function ResultView() {
     <div className="result-shell">
       <div className="result-card">
         {/* Draggable compact top bar */}
-        <div className="result-header" data-tauri-drag-region>
+        <div
+          ref={headerRef}
+          className="result-header"
+          data-tauri-drag-region={!IS_MAC ? true : undefined}
+        >
           <div className="result-tabs">
             {tabs.map((t) => (
               <button

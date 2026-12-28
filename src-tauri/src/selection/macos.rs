@@ -95,6 +95,7 @@ static USER_MANUAL_COPY_GEN: AtomicU64 = AtomicU64::new(0);
 static USER_CMD_C_GEN: AtomicU64 = AtomicU64::new(0);
 static USER_CTRL_C_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_OUTSIDE_CLICK_PID: AtomicI32 = AtomicI32::new(0);
+static LAST_SELECTION_PID: AtomicI32 = AtomicI32::new(0);
 static ACTIVE_SELECTION_LIVE: AtomicBool = AtomicBool::new(false);
 static SELECTION_DONE_PB_COUNT: AtomicIsize = AtomicIsize::new(-1);
 static ACTIVATED_AX_PIDS: Mutex<VecDeque<i32>> = Mutex::new(VecDeque::new());
@@ -489,6 +490,15 @@ fn make_cf_string_from_str(s: &str) -> CFStringRef {
 
 pub fn external_pid_at_last_outside_click() -> Option<i32> {
     let pid = LAST_OUTSIDE_CLICK_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+pub fn last_selection_source_pid() -> Option<i32> {
+    let pid = LAST_SELECTION_PID.load(Ordering::SeqCst);
     if pid > 0 {
         Some(pid)
     } else {
@@ -941,6 +951,11 @@ pub fn start_listener(
                                     });
                                 }
                                 ACTIVE_SELECTION_LIVE.store(true, Ordering::SeqCst);
+                                if let Some(src_pid) = frontmost_external_app_pid()
+                                    .or_else(external_pid_at_last_outside_click)
+                                {
+                                    LAST_SELECTION_PID.store(src_pid, Ordering::SeqCst);
+                                }
                                 debug_log("emit Selected signal");
                                 on_signal(SelectionSignal::Selected(SelectionPayload {
                                     text: clean,
@@ -1002,6 +1017,9 @@ pub fn capture_selection_now() -> Option<SelectionPayload> {
     let ctrl_c_gen = USER_CTRL_C_GEN.load(Ordering::SeqCst);
     let (text, editable) = read_selected_text_macos(None, cmd_c_gen, ctrl_c_gen)?;
     let clean = normalize_selected_text(&text)?;
+    if let Some(src_pid) = frontmost_external_app_pid().or_else(external_pid_at_last_outside_click) {
+        LAST_SELECTION_PID.store(src_pid, Ordering::SeqCst);
+    }
     Some(SelectionPayload {
         text: clean,
         x: cx,
@@ -2541,19 +2559,28 @@ fn is_copy_chord_physically_down() -> bool {
     }
 }
 
-fn is_own_process_frontmost() -> bool {
+fn frontmost_app_pid() -> Option<i32> {
     unsafe {
         let ws: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
         if ws.is_null() {
-            return false;
+            return None;
         }
         let front: *mut AnyObject = objc2::msg_send![ws, frontmostApplication];
         if front.is_null() {
-            return false;
+            return None;
         }
         let pid: i32 = objc2::msg_send![front, processIdentifier];
-        pid == (std::process::id() as i32)
+        if pid > 0 { Some(pid) } else { None }
     }
+}
+
+fn frontmost_external_app_pid() -> Option<i32> {
+    let own = std::process::id() as i32;
+    frontmost_app_pid().filter(|&pid| pid != own)
+}
+
+fn is_own_process_frontmost() -> bool {
+    frontmost_app_pid() == Some(std::process::id() as i32)
 }
 
 fn send_cmd_key(keycode: u16) {
@@ -3133,7 +3160,20 @@ pub fn paste_replacement(text: &str) -> Result<(), String> {
         s
     };
 
-    thread::sleep(Duration::from_millis(80));
+    let target_pid = last_selection_source_pid().or_else(external_pid_at_last_outside_click);
+    for _ in 0..24 {
+        let front = frontmost_app_pid();
+        let own_front = front == Some(std::process::id() as i32);
+        let target_ready = match target_pid {
+            Some(pid) => front == Some(pid),
+            None => !own_front,
+        };
+        if target_ready {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(Duration::from_millis(45));
     send_cmd_key(9); // 'V'
 
     thread::spawn(move || {

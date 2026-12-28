@@ -72,6 +72,13 @@ const OPENAI_PRESETS = [
   }
 ]
 
+const DEFAULT_RESULT_WIDTH = 480
+const DEFAULT_RESULT_HEIGHT = 400
+const MIN_RESULT_WIDTH = 360
+const MAX_RESULT_WIDTH = 3200
+const MIN_RESULT_HEIGHT = 200
+const MAX_RESULT_HEIGHT = 3600
+
 const COMMON_EXCLUDED_PRESETS = [
   'Photoshop.exe',
   'WindowsTerminal.exe',
@@ -92,6 +99,10 @@ export function SettingsView() {
   const [savingMsg, setSavingMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [autoLaunchError, setAutoLaunchError] = useState('')
   const [qrState, setQrState] = useState<QrLoginEvent>({ stage: 'idle', dataUrl: null, hint: '' })
+
+  // Result window default size drafts
+  const [resultWidthDraft, setResultWidthDraft] = useState<string>(String(DEFAULT_RESULT_WIDTH))
+  const [resultHeightDraft, setResultHeightDraft] = useState<string>(String(DEFAULT_RESULT_HEIGHT))
 
   // Custom prompts editor
   const [promptAction, setPromptAction] = useState<string>('translate')
@@ -187,6 +198,28 @@ export function SettingsView() {
   useEffect(() => {
     void loadHistory(historyQuery, starredOnly)
   }, [historyQuery, starredOnly])
+
+  useEffect(() => {
+    if (!config) return
+    setResultWidthDraft(String(Math.round(config.resultWidth ?? DEFAULT_RESULT_WIDTH)))
+    setResultHeightDraft(String(Math.round(config.resultHeight ?? DEFAULT_RESULT_HEIGHT)))
+  }, [config?.resultWidth, config?.resultHeight])
+
+  const commitResultSize = (rawWidth = resultWidthDraft, rawHeight = resultHeightDraft) => {
+    if (!config) return
+    const parsedW = Number(rawWidth)
+    const parsedH = Number(rawHeight)
+    const nextW = Number.isFinite(parsedW)
+      ? Math.min(MAX_RESULT_WIDTH, Math.max(MIN_RESULT_WIDTH, Math.round(parsedW)))
+      : Math.round(config.resultWidth ?? DEFAULT_RESULT_WIDTH)
+    const nextH = Number.isFinite(parsedH)
+      ? Math.min(MAX_RESULT_HEIGHT, Math.max(MIN_RESULT_HEIGHT, Math.round(parsedH)))
+      : Math.round(config.resultHeight ?? DEFAULT_RESULT_HEIGHT)
+    setResultWidthDraft(String(nextW))
+    setResultHeightDraft(String(nextH))
+    if (nextW === config.resultWidth && nextH === config.resultHeight) return
+    void patchConfig({ ...config, resultWidth: nextW, resultHeight: nextH })
+  }
 
   const patchConfig = async (next: AppConfig) => {
     const prev = config
@@ -946,6 +979,75 @@ export function SettingsView() {
                 placeholder="点击录制（默认 Alt+Q）"
                 onChange={(val) => void patchConfig({ ...config, inputShortcut: val })}
               />
+            </div>
+
+            <div className="field-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+              <div>
+                <div className="field-label">结果窗口默认尺寸</div>
+                <div className="field-desc">
+                  每次新打开翻译、解释、总结、识图或查词窗口时固定使用此宽和高（宽 {MIN_RESULT_WIDTH}–{MAX_RESULT_WIDTH}，高 {MIN_RESULT_HEIGHT}–{MAX_RESULT_HEIGHT} px）
+                </div>
+              </div>
+              <div className="size-inputs-row">
+                <label className="size-input-group">
+                  <span>宽</span>
+                  <input
+                    type="number"
+                    className="text-input size-input"
+                    min={MIN_RESULT_WIDTH}
+                    max={MAX_RESULT_WIDTH}
+                    step={10}
+                    value={resultWidthDraft}
+                    onChange={(e) => setResultWidthDraft(e.target.value)}
+                    onBlur={() => commitResultSize()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur()
+                      }
+                    }}
+                  />
+                </label>
+                <span className="size-sep">×</span>
+                <label className="size-input-group">
+                  <span>高</span>
+                  <input
+                    type="number"
+                    className="text-input size-input"
+                    min={MIN_RESULT_HEIGHT}
+                    max={MAX_RESULT_HEIGHT}
+                    step={10}
+                    value={resultHeightDraft}
+                    onChange={(e) => setResultHeightDraft(e.target.value)}
+                    onBlur={() => commitResultSize()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur()
+                      }
+                    }}
+                  />
+                </label>
+                <span className="size-unit">px</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => commitResultSize()}
+                >
+                  应用
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={
+                    (config.resultWidth ?? DEFAULT_RESULT_WIDTH) === DEFAULT_RESULT_WIDTH &&
+                    (config.resultHeight ?? DEFAULT_RESULT_HEIGHT) === DEFAULT_RESULT_HEIGHT
+                  }
+                  onClick={() =>
+                    commitResultSize(String(DEFAULT_RESULT_WIDTH), String(DEFAULT_RESULT_HEIGHT))
+                  }
+                >
+                  恢复默认
+                </button>
+              </div>
             </div>
 
             <div className="field-row">

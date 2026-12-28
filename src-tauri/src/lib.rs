@@ -9,7 +9,11 @@ mod selection;
 mod tts;
 mod windows;
 
-use config::{load_config, load_doubao_session, save_config, AppConfig, DoubaoStatus};
+use config::{
+    load_config, load_doubao_session, normalize_result_dimension, save_config, AppConfig,
+    DoubaoStatus, DEFAULT_RESULT_HEIGHT, DEFAULT_RESULT_WIDTH, MAX_RESULT_HEIGHT,
+    MAX_RESULT_WIDTH, MIN_RESULT_HEIGHT, MIN_RESULT_WIDTH,
+};
 use diag::{is_newer_semver, DiagLog, UpdateCheckResult};
 use doubao::{
     cancel_login_window, is_bilibili_translate_url, logout_doubao, open_captcha_window,
@@ -29,7 +33,7 @@ use selection::{
     start_listener, stop_listener, SelectionControl, SelectionPayload, SelectionSignal,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::image::Image;
@@ -49,29 +53,28 @@ pub struct AppState {
     pub last_selection: Mutex<Option<SelectionPayload>>,
     pub active_capture: Mutex<Option<ScreenCaptureSession>>,
     pub result_pinned: AtomicBool,
-    pub ignore_result_resize_until: Mutex<Option<std::time::Instant>>,
-    pub last_result_logical_size: Mutex<(f64, f64)>,
-    pub result_resize_gen: AtomicU64,
     pub is_quitting: AtomicBool,
     pub tray_enabled_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
-pub(crate) const RESULT_MIN_WIDTH: f64 = 360.0;
-pub(crate) const RESULT_MAX_WIDTH: f64 = 3200.0;
-pub(crate) const RESULT_MIN_HEIGHT: f64 = 200.0;
-pub(crate) const RESULT_MAX_HEIGHT: f64 = 3600.0;
+pub(crate) const RESULT_MIN_WIDTH: f64 = MIN_RESULT_WIDTH;
+pub(crate) const RESULT_MAX_WIDTH: f64 = MAX_RESULT_WIDTH;
+pub(crate) const RESULT_MIN_HEIGHT: f64 = MIN_RESULT_HEIGHT;
+pub(crate) const RESULT_MAX_HEIGHT: f64 = MAX_RESULT_HEIGHT;
 
-fn resolve_result_size(cfg: &AppConfig, default_w: f64, default_h: f64) -> (f64, f64) {
-    let w = cfg
-        .result_width
-        .filter(|v| v.is_finite())
-        .unwrap_or(default_w)
-        .clamp(RESULT_MIN_WIDTH, RESULT_MAX_WIDTH);
-    let h = cfg
-        .result_height
-        .filter(|v| v.is_finite())
-        .unwrap_or(default_h)
-        .clamp(RESULT_MIN_HEIGHT, RESULT_MAX_HEIGHT);
+fn resolve_result_size(cfg: &AppConfig) -> (f64, f64) {
+    let w = normalize_result_dimension(
+        cfg.result_width,
+        DEFAULT_RESULT_WIDTH,
+        RESULT_MIN_WIDTH,
+        RESULT_MAX_WIDTH,
+    );
+    let h = normalize_result_dimension(
+        cfg.result_height,
+        DEFAULT_RESULT_HEIGHT,
+        RESULT_MIN_HEIGHT,
+        RESULT_MAX_HEIGHT,
+    );
     (w, h)
 }
 
@@ -170,8 +173,18 @@ fn update_config(
     mut next: AppConfig,
 ) -> Result<AppConfig, String> {
     let old = state.config.lock().unwrap().clone();
-    next.result_width = old.result_width;
-    next.result_height = old.result_height;
+    next.result_width = Some(normalize_result_dimension(
+        next.result_width.or(old.result_width),
+        DEFAULT_RESULT_WIDTH,
+        RESULT_MIN_WIDTH,
+        RESULT_MAX_WIDTH,
+    ));
+    next.result_height = Some(normalize_result_dimension(
+        next.result_height.or(old.result_height),
+        DEFAULT_RESULT_HEIGHT,
+        RESULT_MIN_HEIGHT,
+        RESULT_MAX_HEIGHT,
+    ));
     next.capture_default_action =
         config::normalize_capture_default_action(&next.capture_default_action);
 
@@ -396,7 +409,7 @@ fn trigger_toolbar_action(
         .as_ref()
         .map(|s| (s.x, s.y))
         .unwrap_or((640, 360));
-    let (target_w, target_h) = resolve_result_size(&cfg, 460.0, if is_word { 320.0 } else { 360.0 });
+    let (target_w, target_h) = resolve_result_size(&cfg);
 
     let already_visible = app
         .get_webview_window("result")
@@ -577,7 +590,7 @@ fn submit_screen_capture(
     };
     let request_id = Uuid::new_v4().to_string();
 
-    let (target_w, target_h) = resolve_result_size(&cfg, 480.0, 420.0);
+    let (target_w, target_h) = resolve_result_size(&cfg);
     windows::position_near_cursor(&app, "result", anchor_x, anchor_y, target_w, target_h, false, true);
 
     let open_payload = ResultOpenPayload {
@@ -717,6 +730,13 @@ fn set_toolbar_drag_region(x: f64, y: f64, width: f64, height: f64) {
     windows::set_toolbar_drag_region(x, y, width, height);
 }
 
+/// The result window frontend reports its header bounds and interactive controls
+/// so the macOS native monitor can drag the window synchronously without cursor jump.
+#[tauri::command]
+fn set_result_drag_regions(header: [f64; 4], excluded: Vec<[f64; 4]>) {
+    windows::set_result_drag_regions(header, excluded);
+}
+
 #[tauri::command]
 fn hide_result_window(app: AppHandle) {
     hide_result_and_unpin(&app, true);
@@ -729,10 +749,15 @@ fn copy_text(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn replace_selection_text(app: AppHandle, text: String) -> Result<(), String> {
+async fn replace_selection_text(app: AppHandle, text: String) -> Result<(), String> {
+    let target_pid = selection::last_selection_source_pid()
+        .or_else(selection::external_pid_at_last_outside_click);
     windows::hide_toolbar(&app);
     hide_result_and_unpin(&app, true);
-    paste_replacement(&text)
+    windows::yield_focus_to_pid(&app, target_pid);
+    tokio::task::spawn_blocking(move || paste_replacement(&text))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -981,7 +1006,7 @@ fn open_quick_input_window(app: &AppHandle) {
         cfg.default_target_lang.clone()
     };
 
-    let (target_w, target_h) = resolve_result_size(&cfg, 500.0, 440.0);
+    let (target_w, target_h) = resolve_result_size(&cfg);
     windows::position_center_active_monitor(app, "result", target_w, target_h);
 
     let open_payload = ResultOpenPayload {
@@ -1425,12 +1450,6 @@ pub fn run() {
                 last_selection: Mutex::new(None),
                 active_capture: Mutex::new(None),
                 result_pinned: AtomicBool::new(false),
-                ignore_result_resize_until: Mutex::new(None),
-                last_result_logical_size: Mutex::new((
-                    cfg.result_width.unwrap_or(460.0),
-                    cfg.result_height.unwrap_or(340.0),
-                )),
-                result_resize_gen: AtomicU64::new(0),
                 is_quitting: AtomicBool::new(false),
                 tray_enabled_item: Mutex::new(None),
             });
@@ -1446,7 +1465,6 @@ pub fn run() {
                 let _ = result_win.set_max_size(None::<tauri::LogicalSize<f64>>);
                 windows::install_result_resize_monitor(&result_win);
                 let h_res = handle.clone();
-                let win_ref = result_win.clone();
                 result_win.on_window_event(move |ev| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
                         let quitting = h_res
@@ -1457,61 +1475,6 @@ pub fn run() {
                             api.prevent_close();
                             hide_result_and_unpin(&h_res, true);
                         }
-                        return;
-                    }
-                    if let tauri::WindowEvent::Resized(phys) = ev {
-                        let st = h_res.state::<AppState>();
-                        let suppressed = st
-                            .ignore_result_resize_until
-                            .lock()
-                            .unwrap()
-                            .map(|until| std::time::Instant::now() < until)
-                            .unwrap_or(false);
-                        if suppressed {
-                            return;
-                        }
-                        if !win_ref.is_visible().unwrap_or(false) {
-                            return;
-                        }
-                        let scale = win_ref.scale_factor().unwrap_or(1.0);
-                        if !scale.is_finite() || scale <= 0.0 {
-                            return;
-                        }
-                        let raw_w = (phys.width as f64 / scale).round();
-                        let raw_h = (phys.height as f64 / scale).round();
-                        if raw_w < 300.0 || raw_h < 160.0 {
-                            return;
-                        }
-                        let w = raw_w.clamp(RESULT_MIN_WIDTH, RESULT_MAX_WIDTH);
-                        let h = raw_h.clamp(RESULT_MIN_HEIGHT, RESULT_MAX_HEIGHT);
-                        {
-                            let mut last = st.last_result_logical_size.lock().unwrap();
-                            if (w - last.0).abs() <= 1.0 && (h - last.1).abs() <= 1.0 {
-                                return;
-                            }
-                            *last = (w, h);
-                        }
-                        let gen = st.result_resize_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                        let h_save = h_res.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(240)).await;
-                            let st = h_save.state::<AppState>();
-                            if st.result_resize_gen.load(Ordering::SeqCst) != gen {
-                                return;
-                            }
-                            let snapshot = {
-                                let mut cfg = st.config.lock().unwrap();
-                                if cfg.result_width == Some(w) && cfg.result_height == Some(h) {
-                                    return;
-                                }
-                                cfg.result_width = Some(w);
-                                cfg.result_height = Some(h);
-                                cfg.clone()
-                            };
-                            if save_config(&h_save, &snapshot).is_ok() {
-                                let _ = h_save.emit("config:changed", &snapshot);
-                            }
-                        });
                     }
                 });
             }
@@ -1680,6 +1643,7 @@ pub fn run() {
             set_result_pinned,
             hide_toolbar_window,
             set_toolbar_drag_region,
+            set_result_drag_regions,
             hide_result_window,
             copy_text,
             replace_selection_text,
@@ -1708,21 +1672,27 @@ mod tests {
     #[test]
     fn resolves_and_clamps_result_window_size() {
         let mut cfg = AppConfig::default();
-        assert_eq!(resolve_result_size(&cfg, 460.0, 320.0), (460.0, 320.0));
+        assert_eq!(
+            resolve_result_size(&cfg),
+            (DEFAULT_RESULT_WIDTH, DEFAULT_RESULT_HEIGHT)
+        );
 
         cfg.result_width = Some(640.0);
         cfg.result_height = Some(520.0);
-        assert_eq!(resolve_result_size(&cfg, 460.0, 320.0), (640.0, 520.0));
+        assert_eq!(resolve_result_size(&cfg), (640.0, 520.0));
 
         cfg.result_width = Some(100.0);
         cfg.result_height = Some(9999.0);
         assert_eq!(
-            resolve_result_size(&cfg, 460.0, 320.0),
+            resolve_result_size(&cfg),
             (RESULT_MIN_WIDTH, RESULT_MAX_HEIGHT)
         );
 
         cfg.result_width = Some(f64::NAN);
         cfg.result_height = Some(f64::INFINITY);
-        assert_eq!(resolve_result_size(&cfg, 500.0, 440.0), (500.0, 440.0));
+        assert_eq!(
+            resolve_result_size(&cfg),
+            (DEFAULT_RESULT_WIDTH, DEFAULT_RESULT_HEIGHT)
+        );
     }
 }

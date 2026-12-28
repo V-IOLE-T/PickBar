@@ -73,6 +73,20 @@ fn default_capture_action() -> String {
     "choose".to_string()
 }
 
+pub const DEFAULT_RESULT_WIDTH: f64 = 480.0;
+pub const DEFAULT_RESULT_HEIGHT: f64 = 400.0;
+pub const MIN_RESULT_WIDTH: f64 = 360.0;
+pub const MAX_RESULT_WIDTH: f64 = 3200.0;
+pub const MIN_RESULT_HEIGHT: f64 = 200.0;
+pub const MAX_RESULT_HEIGHT: f64 = 3600.0;
+
+pub fn normalize_result_dimension(raw: Option<f64>, default: f64, min: f64, max: f64) -> f64 {
+    raw.filter(|v| v.is_finite())
+        .unwrap_or(default)
+        .round()
+        .clamp(min, max)
+}
+
 /// What happens right after the user finishes a screenshot region selection:
 /// `choose` keeps the action bar (original behavior), while the `ocr_*` values
 /// auto-run that vision action immediately without showing the bar.
@@ -146,8 +160,8 @@ impl Default for AppConfig {
             ],
             openai: OpenAiConfig::default(),
             custom_prompts: HashMap::new(),
-            result_width: None,
-            result_height: None,
+            result_width: Some(DEFAULT_RESULT_WIDTH),
+            result_height: Some(DEFAULT_RESULT_HEIGHT),
         }
     }
 }
@@ -256,6 +270,18 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
     }
     cfg.capture_default_action =
         normalize_capture_default_action(&cfg.capture_default_action);
+    cfg.result_width = Some(normalize_result_dimension(
+        cfg.result_width,
+        DEFAULT_RESULT_WIDTH,
+        MIN_RESULT_WIDTH,
+        MAX_RESULT_WIDTH,
+    ));
+    cfg.result_height = Some(normalize_result_dimension(
+        cfg.result_height,
+        DEFAULT_RESULT_HEIGHT,
+        MIN_RESULT_HEIGHT,
+        MAX_RESULT_HEIGHT,
+    ));
     cfg
 }
 
@@ -312,5 +338,33 @@ mod tests {
         assert_eq!(normalize_capture_default_action("ocr_explain"), "ocr_explain");
         assert_eq!(normalize_capture_default_action("choose"), "choose");
         assert_eq!(normalize_capture_default_action("bogus"), "choose");
+    }
+
+    #[test]
+    fn result_dimension_normalizes_defaults_and_bounds() {
+        let def = AppConfig::default();
+        assert_eq!(def.result_width, Some(DEFAULT_RESULT_WIDTH));
+        assert_eq!(def.result_height, Some(DEFAULT_RESULT_HEIGHT));
+
+        assert_eq!(
+            normalize_result_dimension(None, DEFAULT_RESULT_WIDTH, MIN_RESULT_WIDTH, MAX_RESULT_WIDTH),
+            DEFAULT_RESULT_WIDTH
+        );
+        assert_eq!(
+            normalize_result_dimension(Some(f64::NAN), DEFAULT_RESULT_HEIGHT, MIN_RESULT_HEIGHT, MAX_RESULT_HEIGHT),
+            DEFAULT_RESULT_HEIGHT
+        );
+        assert_eq!(
+            normalize_result_dimension(Some(120.4), DEFAULT_RESULT_WIDTH, MIN_RESULT_WIDTH, MAX_RESULT_WIDTH),
+            MIN_RESULT_WIDTH
+        );
+        assert_eq!(
+            normalize_result_dimension(Some(9999.0), DEFAULT_RESULT_HEIGHT, MIN_RESULT_HEIGHT, MAX_RESULT_HEIGHT),
+            MAX_RESULT_HEIGHT
+        );
+        assert_eq!(
+            normalize_result_dimension(Some(540.6), DEFAULT_RESULT_WIDTH, MIN_RESULT_WIDTH, MAX_RESULT_WIDTH),
+            541.0
+        );
     }
 }

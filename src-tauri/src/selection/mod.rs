@@ -171,6 +171,17 @@ pub fn external_pid_at_last_outside_click() -> Option<i32> {
     }
 }
 
+pub fn last_selection_source_pid() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::last_selection_source_pid()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 pub fn present_macos_permission_alert(
     app: &tauri::AppHandle,
     title: &str,
