@@ -331,10 +331,35 @@ pub fn configure_no_activate_window(win: &WebviewWindow) {
 pub fn configure_no_activate_window(win: &WebviewWindow) {
     use objc2::runtime::AnyObject;
 
+    let is_toolbar = win.label() == "toolbar";
     if let Ok(ns_window) = win.ns_window() {
         unsafe {
             let obj = ns_window as *mut AnyObject;
             if !obj.is_null() {
+                if is_toolbar {
+                    // Mark `toolbar` as a genuine WindowServer-level non-activating panel
+                    // (`NSWindowStyleMaskNonactivatingPanel` on NSPanel + `_setPreventsActivation:`
+                    // on NSWindow) so hovering, clicking buttons, or dragging its grip never
+                    // activates PickBar or dismisses auto-hiding hotkey windows (iTerm2 F12,
+                    // Raycast, Spotlight).
+                    let is_panel: bool =
+                        objc2::msg_send![obj, isKindOfClass: objc2::class!(NSPanel)];
+                    if is_panel {
+                        let style: usize = objc2::msg_send![obj, styleMask];
+                        if (style & (1usize << 7)) == 0 {
+                            let _: () = objc2::msg_send![obj, setStyleMask: style | (1usize << 7)];
+                        }
+                        let _: () = objc2::msg_send![obj, setFloatingPanel: true];
+                        let _: () = objc2::msg_send![obj, setBecomesKeyOnlyIfNeeded: true];
+                    }
+                    let can_prevent_activation: bool = objc2::msg_send![
+                        obj,
+                        respondsToSelector: objc2::sel!(_setPreventsActivation:)
+                    ];
+                    if can_prevent_activation {
+                        let _: () = objc2::msg_send![obj, _setPreventsActivation: true];
+                    }
+                }
                 // NSStatusWindowLevel (25) floats above normal & pinned windows without
                 // requiring makeKeyAndOrderFront:.
                 let _: () = objc2::msg_send![obj, setLevel: 25isize];
@@ -1177,11 +1202,96 @@ pub fn yield_focus_to_pid(app: &AppHandle, target_pid: Option<i32>) {
     }
 }
 
-/// When the user clicks outside PickBar while a pinned Result / Quick Input window
-/// is visible on screen, explicitly yield PickBar's keyWindow & app-active state
-/// so subsequent Cmd+C / keyboard shortcuts go 100% to the external app.
+/// Pure decision helper (unit-tested below): on an `OutsideClick`, should PickBar
+/// actively yield/activate `target_pid`?
+///
+/// CRITICAL: Only hand off activation when PickBar ITSELF was holding `isActive` or
+/// `isKeyWindow` focus (e.g. right after typing in a pinned `result` window).
+/// When PickBar was NOT active, macOS WindowServer is already routing focus natively
+/// to whichever window the user clicked — calling `activateWithOptions:` while
+/// PickBar is inactive would hijack focus away from `layer > 0` floating windows
+/// (such as iTerm2's F12 Hotkey Window with `AutoHides: True`, Raycast, or Spotlight).
+pub(crate) fn should_handoff_focus_on_outside_click(
+    pickbar_app_active: bool,
+    pickbar_window_key: bool,
+    target_pid: Option<i32>,
+    own_pid: i32,
+) -> Option<i32> {
+    if !pickbar_app_active && !pickbar_window_key {
+        return None;
+    }
+    target_pid.filter(|&pid| pid > 0 && pid != own_pid)
+}
+
+/// When the user clicks outside PickBar while PickBar holds `keyWindow` / `NSApp.isActive`
+/// (such as after typing in a pinned Result / Quick Input window), explicitly relinquish
+/// PickBar's focus to the clicked external process without interfering when PickBar is idle.
 pub fn yield_focus_from_pinned_windows(app: &AppHandle) {
-    yield_focus_to_pid(app, crate::selection::external_pid_at_last_outside_click());
+    let _ = app.emit("result:blur-inputs", ());
+    #[cfg(target_os = "macos")]
+    {
+        let target_pid = crate::selection::external_pid_at_last_outside_click();
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || unsafe {
+            use objc2::runtime::AnyObject;
+            let mut was_window_key = false;
+            if let Some(res_win) = app_handle.get_webview_window("result") {
+                if let Ok(ns_win) = res_win.ns_window() {
+                    let obj = ns_win as *mut AnyObject;
+                    if !obj.is_null() {
+                        let is_key: bool = objc2::msg_send![obj, isKeyWindow];
+                        if is_key {
+                            was_window_key = true;
+                            let _: () = objc2::msg_send![obj, resignKeyWindow];
+                        }
+                    }
+                }
+            }
+            let ns_app: *mut AnyObject =
+                objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+            let was_app_active = if !ns_app.is_null() {
+                objc2::msg_send![ns_app, isActive]
+            } else {
+                false
+            };
+            let own_pid = std::process::id() as i32;
+            let Some(pid_to_activate) = should_handoff_focus_on_outside_click(
+                was_app_active,
+                was_window_key,
+                target_pid,
+                own_pid,
+            ) else {
+                if was_app_active && !ns_app.is_null() {
+                    let _: () = objc2::msg_send![ns_app, deactivate];
+                }
+                return;
+            };
+
+            let target_app: *mut AnyObject = objc2::msg_send![
+                objc2::class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: pid_to_activate
+            ];
+            if !target_app.is_null() {
+                if !ns_app.is_null() {
+                    let can_yield: bool = objc2::msg_send![
+                        ns_app,
+                        respondsToSelector: objc2::sel!(yieldActivationToApplication:)
+                    ];
+                    if can_yield {
+                        let _: () =
+                            objc2::msg_send![ns_app, yieldActivationToApplication: target_app];
+                    }
+                }
+                let _: bool = objc2::msg_send![target_app, activateWithOptions: 2usize];
+            }
+            if !ns_app.is_null() {
+                let active: bool = objc2::msg_send![ns_app, isActive];
+                if active {
+                    let _: () = objc2::msg_send![ns_app, deactivate];
+                }
+            }
+        });
+    }
 }
 
 pub fn hide_toolbar(app: &AppHandle) {
@@ -1700,6 +1810,35 @@ mod tests {
         assert_eq!(
             compute_dragged_cocoa_origin(320.0, 410.0, -45.5, 22.0),
             (274.5, 432.0)
+        );
+    }
+
+    #[test]
+    fn outside_click_focus_handoff_never_steals_focus_when_pickbar_inactive() {
+        // PickBar is idle in background while user clicks inside iTerm2 F12 Hotkey Window:
+        // MUST NOT activate any background `layer == 0` PID.
+        assert_eq!(
+            should_handoff_focus_on_outside_click(false, false, Some(4242), 1000),
+            None
+        );
+        // PickBar holds active/key focus (e.g. pinned result window) and user clicks external app:
+        // hands off focus cleanly to that external PID.
+        assert_eq!(
+            should_handoff_focus_on_outside_click(true, false, Some(4242), 1000),
+            Some(4242)
+        );
+        assert_eq!(
+            should_handoff_focus_on_outside_click(false, true, Some(4242), 1000),
+            Some(4242)
+        );
+        // Never activates own PID or invalid PID.
+        assert_eq!(
+            should_handoff_focus_on_outside_click(true, true, Some(1000), 1000),
+            None
+        );
+        assert_eq!(
+            should_handoff_focus_on_outside_click(true, true, Some(0), 1000),
+            None
         );
     }
 }

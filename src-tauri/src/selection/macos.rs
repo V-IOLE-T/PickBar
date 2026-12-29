@@ -251,8 +251,13 @@ enum MacHookAction {
         gen_id: u64,
         cmd_c_gen_at_up: u64,
         ctrl_c_gen_at_up: u64,
+        down_floating_window_id: Option<u32>,
+        window_owners: Vec<String>,
     },
-    OutsideClick,
+    OutsideClick {
+        x: i32,
+        y: i32,
+    },
     /// Wheel / trackpad scroll outside PickBar (dismisses toolbar only).
     ScrollOutside,
     /// Escape key pressed while the OCR overlay may be active.
@@ -269,6 +274,9 @@ struct TapContext {
     down_pos: Option<(f64, f64)>,
     down_time: Option<Instant>,
     down_in_self: bool,
+    down_in_screenshot_overlay: bool,
+    down_floating_window_id: Option<u32>,
+    down_window_owners: Vec<String>,
     last_up_pos: Option<(f64, f64)>,
     last_up_time: Option<Instant>,
 }
@@ -506,31 +514,66 @@ pub fn last_selection_source_pid() -> Option<i32> {
     }
 }
 
-/// Inspect visible on-screen windows under `(x, y)` to check whether the click lands on PickBar
-/// and identify the topmost normal-layer (`layer == 0`) external process PID under `(x, y)`.
+/// Identify known macOS screenshot / region-capture overlay process names (`kCGWindowOwnerName`)
+/// so area-selection drags (such as CleanShot X `F1`, macOS `screencaptureui`, Shottr, Snipaste,
+/// Xnip, PixPin, Flameshot, iShot) are never treated as text selections or probed with `Cmd+C`.
+fn is_known_screenshot_overlay_owner(owner: &str) -> bool {
+    let lower = owner.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "cleanshot",
+        "screencaptureui",
+        "screenshot",
+        "截屏",
+        "shottr",
+        "snipaste",
+        "xnip",
+        "pixpin",
+        "flameshot",
+        "ishot",
+    ]
+    .iter()
+    .any(|kw| lower == *kw || lower.contains(kw))
+}
+
+#[derive(Clone, Debug, Default)]
+struct PointWindowHit {
+    in_self: bool,
+    layer0_pid: Option<i32>,
+    in_screenshot_overlay: bool,
+    top_floating_window_id: Option<u32>,
+    window_owners: Vec<String>,
+}
+
+/// Inspect visible on-screen windows under `(x, y)` to check whether the click lands on PickBar,
+/// detect active screenshot-capture overlays (`layer > 0`), and identify the topmost normal-layer
+/// (`layer == 0`) external process PID under `(x, y)`.
 ///
 /// Important: third-party macOS utilities (notch HUDs, cursor/keyboard overlays, screen dimmers)
 /// frequently keep full-screen or floating windows above `NSStatusWindowLevel` (`layer > 0`).
-/// Stopping (`break`) on a foreign `layer > 0` overlay previously misclassified clicks on
-/// PickBar's floating `toolbar` as `OutsideClick`, hiding the toolbar right under the cursor.
-fn inspect_point_window_owner(x: f64, y: f64) -> (bool, Option<i32>) {
+/// Never `break` early on a foreign `layer != 0` window before checking `pid == own_pid`,
+/// otherwise clicks on PickBar's floating `toolbar` would be misclassified as `OutsideClick`.
+fn inspect_point_window_owner(x: f64, y: f64) -> PointWindowHit {
     unsafe {
         let arr = CGWindowListCopyWindowInfo(
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
             0,
         );
         if arr.is_null() {
-            return (false, None);
+            return PointWindowHit::default();
         }
         let k_pid = make_cf_string(b"kCGWindowOwnerPID\0");
+        let k_owner = make_cf_string(b"kCGWindowOwnerName\0");
+        let k_number = make_cf_string(b"kCGWindowNumber\0");
         let k_bounds = make_cf_string(b"kCGWindowBounds\0");
         let k_alpha = make_cf_string(b"kCGWindowAlpha\0");
         let k_layer = make_cf_string(b"kCGWindowLayer\0");
         let own_pid = std::process::id() as i32;
 
         let count = CFArrayGetCount(arr);
-        let mut hit_own = false;
-        let mut external_pid: Option<i32> = None;
+        let mut hit = PointWindowHit::default();
         for i in 0..count {
             let dict = CFArrayGetValueAtIndex(arr, i) as CFDictionaryRef;
             if dict.is_null() {
@@ -580,7 +623,7 @@ fn inspect_point_window_owner(x: f64, y: f64) -> (bool, Option<i32>) {
             }
 
             if pid == own_pid {
-                hit_own = true;
+                hit.in_self = true;
                 break;
             }
 
@@ -593,13 +636,45 @@ fn inspect_point_window_owner(x: f64, y: f64) -> (bool, Option<i32>) {
                     &mut layer as *mut i32 as *mut c_void,
                 );
             }
+
+            let owner_val = CFDictionaryGetValue(dict, k_owner as *const c_void) as CFStringRef;
+            if let Some(owner_name) = cf_string_to_rust(owner_val).filter(|s| !s.trim().is_empty()) {
+                if layer > 0 && is_known_screenshot_overlay_owner(&owner_name) {
+                    hit.in_screenshot_overlay = true;
+                }
+                if hit.window_owners.len() < 4
+                    && !hit.window_owners.iter().any(|existing| existing == &owner_name)
+                {
+                    hit.window_owners.push(owner_name);
+                }
+            }
+
+            if layer > 0
+                && hit.top_floating_window_id.is_none()
+                && rect.size.width >= 80.0
+                && rect.size.height >= 80.0
+            {
+                let mut win_num: i32 = 0;
+                let num_val = CFDictionaryGetValue(dict, k_number as *const c_void) as CFNumberRef;
+                if !num_val.is_null() {
+                    let _ = CFNumberGetValue(
+                        num_val,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        &mut win_num as *mut i32 as *mut c_void,
+                    );
+                    if win_num > 0 {
+                        hit.top_floating_window_id = Some(win_num as u32);
+                    }
+                }
+            }
+
             // Only a normal-level (`layer == 0`) foreground app window can occlude
             // PickBar's normal-level Settings window; floating overlays (`layer != 0`)
             // from third-party utilities must not shadow PickBar's floating toolbar/result.
             if layer == 0 {
-                hit_own = false;
+                hit.in_self = false;
                 if pid > 0 {
-                    external_pid = Some(pid);
+                    hit.layer0_pid = Some(pid);
                 }
                 break;
             }
@@ -607,6 +682,12 @@ fn inspect_point_window_owner(x: f64, y: f64) -> (bool, Option<i32>) {
 
         if !k_layer.is_null() {
             CFRelease(k_layer);
+        }
+        if !k_number.is_null() {
+            CFRelease(k_number);
+        }
+        if !k_owner.is_null() {
+            CFRelease(k_owner);
         }
         if !k_pid.is_null() {
             CFRelease(k_pid);
@@ -618,12 +699,125 @@ fn inspect_point_window_owner(x: f64, y: f64) -> (bool, Option<i32>) {
             CFRelease(k_alpha);
         }
         CFRelease(arr);
-        (hit_own, external_pid)
+        hit
+    }
+}
+
+/// Check whether a floating (`layer > 0`) `CGWindowNumber` recorded at `mouseDown`
+/// is still visible on screen after `mouseUp`.
+///
+/// Persistent desktop dimmers (`HazeOver`, `MonitorControl`) and interactive floating
+/// panels (`iTerm2` Hotkey Window, `Raycast`, `Spotlight`) remain on screen after a drag,
+/// whereas transient screenshot-capture overlays (`CleanShot X`, `screencaptureui`,
+/// `WeChat`/`Feishu`/`QQ` screenshot) close as soon as `mouseUp` finishes the capture.
+fn is_cg_window_still_on_screen(window_id: u32) -> bool {
+    if window_id == 0 {
+        return false;
+    }
+    unsafe {
+        let arr = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if arr.is_null() {
+            return true;
+        }
+        let k_number = make_cf_string(b"kCGWindowNumber\0");
+        let k_bounds = make_cf_string(b"kCGWindowBounds\0");
+        let k_alpha = make_cf_string(b"kCGWindowAlpha\0");
+        let count = CFArrayGetCount(arr);
+        let mut alive = false;
+
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(arr, i) as CFDictionaryRef;
+            if dict.is_null() {
+                continue;
+            }
+            let mut win_num: i32 = 0;
+            let num_val = CFDictionaryGetValue(dict, k_number as *const c_void) as CFNumberRef;
+            if num_val.is_null()
+                || !CFNumberGetValue(
+                    num_val,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    &mut win_num as *mut i32 as *mut c_void,
+                )
+                || (win_num as u32) != window_id
+            {
+                continue;
+            }
+            let bounds_val =
+                CFDictionaryGetValue(dict, k_bounds as *const c_void) as CFDictionaryRef;
+            let mut rect = CGRect::default();
+            if bounds_val.is_null()
+                || !CGRectMakeWithDictionaryRepresentation(bounds_val, &mut rect)
+                || rect.size.width <= 1.0
+                || rect.size.height <= 1.0
+            {
+                break;
+            }
+            let mut alpha_f: f64 = 1.0;
+            let alpha_val = CFDictionaryGetValue(dict, k_alpha as *const c_void) as CFNumberRef;
+            if !alpha_val.is_null() {
+                let _ = CFNumberGetValue(
+                    alpha_val,
+                    K_CF_NUMBER_FLOAT64_TYPE,
+                    &mut alpha_f as *mut f64 as *mut c_void,
+                );
+            }
+            alive = alpha_f > 0.01;
+            break;
+        }
+
+        if !k_alpha.is_null() {
+            CFRelease(k_alpha);
+        }
+        if !k_bounds.is_null() {
+            CFRelease(k_bounds);
+        }
+        if !k_number.is_null() {
+            CFRelease(k_number);
+        }
+        CFRelease(arr);
+        alive
+    }
+}
+
+/// Resolve the real interactive external process PID at `(x, y)` via Accessibility
+/// hit-testing (`AXUIElementCopyElementAtPosition`).
+///
+/// Unlike raw `CGWindowListCopyWindowInfo`, WindowServer's AX hit-test automatically
+/// skips mouse-transparent (`ignoresMouseEvents = YES`) screen dimmers/HUDs while
+/// accurately hitting `layer > 0` interactive floating windows (such as iTerm2's F12
+/// Hotkey Window, Raycast, or Spotlight) instead of falling through to `layer == 0`.
+fn resolve_clickable_external_pid_at_point(x: i32, y: i32) -> Option<i32> {
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let mut elem: AXUIElementRef = ptr::null();
+        let err = AXUIElementCopyElementAtPosition(sys, x as f32, y as f32, &mut elem);
+        CFRelease(sys);
+        if err != 0 || elem.is_null() {
+            return None;
+        }
+        let mut pid: i32 = 0;
+        let ok = AXUIElementGetPid(elem, &mut pid) == 0;
+        CFRelease(elem);
+        let own_pid = std::process::id() as i32;
+        if ok && pid > 0 && pid != own_pid {
+            Some(pid)
+        } else {
+            None
+        }
     }
 }
 
 fn is_point_in_own_process(x: f64, y: f64) -> bool {
-    inspect_point_window_owner(x, y).0
+    inspect_point_window_owner(x, y).in_self
 }
 
 extern "C" fn event_tap_callback(
@@ -654,22 +848,32 @@ extern "C" fn event_tap_callback(
 
     match event_type {
         K_CG_EVENT_LEFT_MOUSE_DOWN => {
-            let (in_self, ext_pid) = inspect_point_window_owner(loc.x, loc.y);
-            ctx.down_in_self = in_self;
+            let hit = inspect_point_window_owner(loc.x, loc.y);
+            ctx.down_in_self = hit.in_self;
+            ctx.down_in_screenshot_overlay = hit.in_screenshot_overlay;
+            ctx.down_floating_window_id = hit.top_floating_window_id;
+            ctx.down_window_owners = hit.window_owners;
             ctx.down_pos = Some((loc.x, loc.y));
             ctx.down_time = Some(Instant::now());
-            if !in_self {
+            if !hit.in_self {
                 ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
-                LAST_OUTSIDE_CLICK_PID.store(ext_pid.unwrap_or(0), Ordering::SeqCst);
+                LAST_OUTSIDE_CLICK_PID.store(hit.layer0_pid.unwrap_or(0), Ordering::SeqCst);
                 EVENT_GEN.fetch_add(1, Ordering::SeqCst);
-                let _ = ctx.tx.send(MacHookAction::OutsideClick);
+                let _ = ctx.tx.send(MacHookAction::OutsideClick {
+                    x: loc.x.round() as i32,
+                    y: loc.y.round() as i32,
+                });
             }
         }
         K_CG_EVENT_LEFT_MOUSE_UP => {
             let was_in_self = ctx.down_in_self;
+            let was_in_screenshot_overlay = ctx.down_in_screenshot_overlay;
+            let down_floating_win = ctx.down_floating_window_id.take();
+            let mut owners = std::mem::take(&mut ctx.down_window_owners);
             let down = ctx.down_pos.take();
             let down_time = ctx.down_time.take();
             ctx.down_in_self = false;
+            ctx.down_in_screenshot_overlay = false;
 
             let now = Instant::now();
             let held_ms = down_time
@@ -687,15 +891,24 @@ extern "C" fn event_tap_callback(
             };
             ctx.last_up_pos = Some((loc.x, loc.y));
             ctx.last_up_time = Some(now);
+            let up_hit = inspect_point_window_owner(loc.x, loc.y);
             debug_log(&format!(
-                "mouse up was_in_self={} drag={} dbl={} at=({}, {})",
+                "mouse up was_in_self={} drag={} dbl={} screenshot_ov={} at=({}, {})",
                 was_in_self,
                 is_drag,
                 is_dbl,
+                was_in_screenshot_overlay || up_hit.in_screenshot_overlay,
                 loc.x.round() as i32,
                 loc.y.round() as i32
             ));
-            if !was_in_self && !is_point_in_own_process(loc.x, loc.y) && (is_drag || is_dbl) {
+            if was_in_screenshot_overlay || up_hit.in_screenshot_overlay {
+                debug_log("mouse up skipped: screenshot overlay active");
+            } else if !was_in_self && !up_hit.in_self && (is_drag || is_dbl) {
+                for name in up_hit.window_owners {
+                    if owners.len() < 6 && !owners.iter().any(|e| e == &name) {
+                        owners.push(name);
+                    }
+                }
                 let (down_x, down_y) = down
                     .map(|(dx, dy)| (dx.round() as i32, dy.round() as i32))
                     .unwrap_or((loc.x.round() as i32, loc.y.round() as i32));
@@ -711,16 +924,21 @@ extern "C" fn event_tap_callback(
                     gen_id,
                     cmd_c_gen_at_up,
                     ctrl_c_gen_at_up,
+                    down_floating_window_id: if is_drag { down_floating_win } else { None },
+                    window_owners: owners,
                 });
             }
         }
         K_CG_EVENT_RIGHT_MOUSE_DOWN => {
-            let (in_self, ext_pid) = inspect_point_window_owner(loc.x, loc.y);
-            if !in_self {
+            let hit = inspect_point_window_owner(loc.x, loc.y);
+            if !hit.in_self {
                 ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
-                LAST_OUTSIDE_CLICK_PID.store(ext_pid.unwrap_or(0), Ordering::SeqCst);
+                LAST_OUTSIDE_CLICK_PID.store(hit.layer0_pid.unwrap_or(0), Ordering::SeqCst);
                 EVENT_GEN.fetch_add(1, Ordering::SeqCst);
-                let _ = ctx.tx.send(MacHookAction::OutsideClick);
+                let _ = ctx.tx.send(MacHookAction::OutsideClick {
+                    x: loc.x.round() as i32,
+                    y: loc.y.round() as i32,
+                });
             }
         }
         K_CG_EVENT_SCROLL_WHEEL => {
@@ -800,6 +1018,9 @@ pub fn start_listener(
                 down_pos: None,
                 down_time: None,
                 down_in_self: false,
+                down_in_screenshot_overlay: false,
+                down_floating_window_id: None,
+                down_window_owners: Vec::new(),
                 last_up_pos: None,
                 last_up_time: None,
             }));
@@ -871,8 +1092,15 @@ pub fn start_listener(
         .spawn(move || {
             while let Ok(action) = rx.recv() {
                 match action {
-                    MacHookAction::OutsideClick => {
+                    MacHookAction::OutsideClick { x, y } => {
                         ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
+                        if let Some(real_pid) = resolve_clickable_external_pid_at_point(x, y) {
+                            LAST_OUTSIDE_CLICK_PID.store(real_pid, Ordering::SeqCst);
+                        } else if LAST_OUTSIDE_CLICK_PID.load(Ordering::SeqCst) <= 0 {
+                            if let Some(front_pid) = frontmost_external_app_pid() {
+                                LAST_OUTSIDE_CLICK_PID.store(front_pid, Ordering::SeqCst);
+                            }
+                        }
                         on_signal(SelectionSignal::OutsideClick);
                     }
                     MacHookAction::ScrollOutside => {
@@ -894,6 +1122,8 @@ pub fn start_listener(
                         gen_id,
                         cmd_c_gen_at_up,
                         ctrl_c_gen_at_up,
+                        down_floating_window_id,
+                        window_owners,
                     } => {
                         if !control.enabled.load(Ordering::SeqCst) {
                             debug_log("candidate skipped: selection disabled");
@@ -909,13 +1139,49 @@ pub fn start_listener(
                             debug_log("candidate aborted: superseded by newer input");
                             continue;
                         }
-                        let app_name = read_focused_app_name().unwrap_or_default();
-                        if is_app_excluded(&app_name, &control.excluded_apps.lock().unwrap()) {
-                            debug_log(&format!("candidate skipped: excluded app `{}`", app_name));
-                            continue;
+                        if let Some(wid) = down_floating_window_id {
+                            if !is_cg_window_still_on_screen(wid) {
+                                debug_log(&format!(
+                                    "candidate skipped: floating overlay window {} closed on mouseUp",
+                                    wid
+                                ));
+                                continue;
+                            }
+                        }
+                        let focused_title = read_focused_app_name().unwrap_or_default();
+                        let (front_name, front_bundle) = frontmost_app_name_and_bundle();
+                        let app_name = if !focused_title.trim().is_empty() {
+                            focused_title.clone()
+                        } else {
+                            front_name.clone().unwrap_or_default()
+                        };
+                        {
+                            let excluded = control.excluded_apps.lock().unwrap();
+                            let mut candidates: Vec<&str> = Vec::with_capacity(4 + window_owners.len());
+                            if !focused_title.is_empty() {
+                                candidates.push(focused_title.as_str());
+                            }
+                            if let Some(ref n) = front_name {
+                                candidates.push(n.as_str());
+                            }
+                            if let Some(ref b) = front_bundle {
+                                candidates.push(b.as_str());
+                            }
+                            for owner in &window_owners {
+                                candidates.push(owner.as_str());
+                            }
+                            if is_any_app_identifier_excluded(&candidates, &excluded) {
+                                debug_log(&format!(
+                                    "candidate skipped: excluded app `{}`",
+                                    app_name
+                                ));
+                                continue;
+                            }
                         }
                         let selected = read_selected_text_macos(
                             Some(((down_x, down_y), (x, y))),
+                            Some(pb_before_candidate),
+                            &app_name,
                             cmd_c_gen_at_up,
                             ctrl_c_gen_at_up,
                         );
@@ -999,6 +1265,13 @@ fn is_app_excluded(app_name: &str, excluded: &[String]) -> bool {
     })
 }
 
+fn is_any_app_identifier_excluded(candidates: &[&str], excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    candidates.iter().any(|name| is_app_excluded(name, excluded))
+}
+
 pub fn capture_selection_now() -> Option<SelectionPayload> {
     let loc = unsafe {
         let ev = CGEventCreate(ptr::null());
@@ -1015,7 +1288,7 @@ pub fn capture_selection_now() -> Option<SelectionPayload> {
     let cy = loc.y.round() as i32;
     let cmd_c_gen = USER_CMD_C_GEN.load(Ordering::SeqCst);
     let ctrl_c_gen = USER_CTRL_C_GEN.load(Ordering::SeqCst);
-    let (text, editable) = read_selected_text_macos(None, cmd_c_gen, ctrl_c_gen)?;
+    let (text, editable) = read_selected_text_macos(None, None, &app_name, cmd_c_gen, ctrl_c_gen)?;
     let clean = normalize_selected_text(&text)?;
     if let Some(src_pid) = frontmost_external_app_pid().or_else(external_pid_at_last_outside_click) {
         LAST_SELECTION_PID.store(src_pid, Ordering::SeqCst);
@@ -2438,6 +2711,8 @@ fn is_non_text_ui_control_at_point(x: i32, y: i32) -> bool {
 ///    are filtered out and poisoned.
 fn read_selected_text_macos(
     drag_anchors: Option<((i32, i32), (i32, i32))>,
+    pb_before_candidate: Option<isize>,
+    focused_app_name: &str,
     cmd_c_gen_at_up: u64,
     ctrl_c_gen_at_up: u64,
 ) -> Option<(String, bool)> {
@@ -2472,7 +2747,12 @@ fn read_selected_text_macos(
         .map(|(_, up)| is_editable_element_at_point(up.0, up.1))
         .unwrap_or(false);
 
-    if let Some(copied) = read_via_clipboard(cmd_c_gen_at_up, ctrl_c_gen_at_up) {
+    if let Some(copied) = read_via_clipboard(
+        pb_before_candidate,
+        focused_app_name,
+        cmd_c_gen_at_up,
+        ctrl_c_gen_at_up,
+    ) {
         let drag_leaf_probe = if ax_opt.is_none() {
             drag_anchors.and_then(|(down, up)| {
                 let (start_pt, end_pt) = ordered_drag_endpoints(down, up);
@@ -2561,16 +2841,51 @@ fn is_copy_chord_physically_down() -> bool {
 
 fn frontmost_app_pid() -> Option<i32> {
     unsafe {
+        let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
         let ws: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
-        if ws.is_null() {
-            return None;
+        let pid = if !ws.is_null() {
+            let front: *mut AnyObject = objc2::msg_send![ws, frontmostApplication];
+            if !front.is_null() {
+                let p: i32 = objc2::msg_send![front, processIdentifier];
+                if p > 0 { Some(p) } else { None }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !pool.is_null() {
+            let _: () = objc2::msg_send![pool, drain];
         }
-        let front: *mut AnyObject = objc2::msg_send![ws, frontmostApplication];
-        if front.is_null() {
-            return None;
+        pid
+    }
+}
+
+fn frontmost_app_name_and_bundle() -> (Option<String>, Option<String>) {
+    unsafe {
+        let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
+        let ws: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        let mut name_out: Option<String> = None;
+        let mut bundle_out: Option<String> = None;
+        if !ws.is_null() {
+            let front: *mut AnyObject = objc2::msg_send![ws, frontmostApplication];
+            if !front.is_null() {
+                let loc_name: *mut AnyObject = objc2::msg_send![front, localizedName];
+                if !loc_name.is_null() {
+                    name_out = cf_string_to_rust(loc_name as CFStringRef)
+                        .filter(|s| !s.trim().is_empty());
+                }
+                let bundle_id: *mut AnyObject = objc2::msg_send![front, bundleIdentifier];
+                if !bundle_id.is_null() {
+                    bundle_out = cf_string_to_rust(bundle_id as CFStringRef)
+                        .filter(|s| !s.trim().is_empty());
+                }
+            }
         }
-        let pid: i32 = objc2::msg_send![front, processIdentifier];
-        if pid > 0 { Some(pid) } else { None }
+        if !pool.is_null() {
+            let _: () = objc2::msg_send![pool, drain];
+        }
+        (name_out, bundle_out)
     }
 }
 
@@ -2885,7 +3200,150 @@ fn sync_pasteboard_if_manual_copy_occurred_since_up(
 ///   the exact copied selection stays on the user's clipboard!
 /// - Does NOT abort when `Control` is held down, so holding `Ctrl` to press `Ctrl+C`
 ///   never blocks selection capture.
-fn read_via_clipboard(cmd_c_gen_at_up: u64, ctrl_c_gen_at_up: u64) -> Option<String> {
+fn is_graphics_or_image_editor_app(app_name: &str) -> bool {
+    let lower = app_name.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "preview",
+        "预览",
+        "photoshop",
+        "illustrator",
+        "figma",
+        "sketch",
+        "affinity",
+        "pixelmator",
+        "acorn",
+        "keynote",
+        "freeform",
+        "无边记",
+    ]
+    .iter()
+    .any(|kw| lower == *kw || lower.contains(kw))
+}
+
+/// Detect whether a non-text pasteboard write that landed during PickBar's `264ms`
+/// `Cmd+C` poll window came from an external screenshot capture utility (such as
+/// CleanShot X asynchronously finishing PNG/TIFF encoding right after `mouseUp`).
+fn utis_look_like_external_screenshot(utis: &[String], focused_app_name: &str) -> bool {
+    if utis.is_empty() {
+        return false;
+    }
+    let mut has_raster_image = false;
+    let mut has_non_raster_payload = false;
+    for raw in utis {
+        let u = raw.trim().to_lowercase();
+        if u.is_empty()
+            || u == "org.nspasteboard.transienttype"
+            || u == "org.nspasteboard.autogeneratedtype"
+        {
+            continue;
+        }
+        if [
+            "cleanshot",
+            "screencapture",
+            "shottr",
+            "snipaste",
+            "xnip",
+            "pixpin",
+            "ishot",
+        ]
+        .iter()
+        .any(|kw| u.contains(kw))
+        {
+            return true;
+        }
+        if matches!(
+            u.as_str(),
+            "public.png"
+                | "public.tiff"
+                | "public.jpeg"
+                | "public.heic"
+                | "apple png pasteboard type"
+                | "next tiff v4.0 pasteboard type"
+                | "public.image"
+        ) {
+            has_raster_image = true;
+        } else if u.contains("text")
+            || u.contains("string")
+            || u.contains("rtf")
+            || u.contains("html")
+            || u.contains("file-url")
+            || u.contains("url")
+            || u.contains("pdf")
+            || u.contains("iwork")
+            || u.contains("adobe")
+            || u.contains("figma")
+            || u.contains("sketch")
+            || u.contains("openxmlformats")
+        {
+            has_non_raster_payload = true;
+        }
+    }
+    has_raster_image
+        && !has_non_raster_payload
+        && !is_graphics_or_image_editor_app(focused_app_name)
+}
+
+/// Pure decision helper (unit-tested below): after `send_cmd_key(8)` saw `changeCount`
+/// advance to `probe_count`, is it safe to restore the pre-probe pasteboard snapshot?
+fn should_restore_clipboard_after_probe(
+    any_manual_copy: bool,
+    probe_count: isize,
+    latest_count: isize,
+    captured_utf8: Option<&str>,
+    current_utis: &[String],
+    focused_app_name: &str,
+) -> bool {
+    if any_manual_copy || latest_count != probe_count {
+        return false;
+    }
+    let has_text = captured_utf8
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_text && utis_look_like_external_screenshot(current_utis, focused_app_name) {
+        return false;
+    }
+    true
+}
+
+unsafe fn read_pasteboard_first_item_utis(pb: *mut AnyObject) -> Vec<String> {
+    let mut out = Vec::new();
+    let items_arr: *mut AnyObject = objc2::msg_send![pb, pasteboardItems];
+    if items_arr.is_null() {
+        return out;
+    }
+    let count: usize = objc2::msg_send![items_arr, count];
+    if count == 0 {
+        return out;
+    }
+    let item: *mut AnyObject = objc2::msg_send![items_arr, objectAtIndex: 0usize];
+    if item.is_null() {
+        return out;
+    }
+    let types_arr: *mut AnyObject = objc2::msg_send![item, types];
+    if types_arr.is_null() {
+        return out;
+    }
+    let tcount: usize = objc2::msg_send![types_arr, count];
+    for j in 0..tcount {
+        let ty_obj: *mut AnyObject = objc2::msg_send![types_arr, objectAtIndex: j];
+        if !ty_obj.is_null() {
+            if let Some(uti) = cf_string_to_rust(ty_obj as CFStringRef) {
+                out.push(uti);
+            }
+        }
+    }
+    out
+}
+
+fn read_via_clipboard(
+    pb_before_candidate: Option<isize>,
+    focused_app_name: &str,
+    cmd_c_gen_at_up: u64,
+    ctrl_c_gen_at_up: u64,
+) -> Option<String> {
     for _ in 0..5 {
         if !is_shift_or_alt_down() {
             break;
@@ -2925,6 +3383,18 @@ fn read_via_clipboard(cmd_c_gen_at_up: u64, ctrl_c_gen_at_up: u64) -> Option<Str
                 }
             }
 
+            // If another process ALREADY modified NSPasteboard right after `mouseUp`
+            // before PickBar sent any synthetic Cmd+C (e.g. CleanShot X writing a PNG
+            // screenshot, or iTerm2 `Copy to pasteboard on selection` writing terminal
+            // text), never clobber it with a synthetic Cmd+C or old snapshot restore.
+            let pre_probe_count: isize = objc2::msg_send![pb, changeCount];
+            if let Some(baseline) = pb_before_candidate.filter(|&c| c >= 0) {
+                if pre_probe_count != baseline {
+                    debug_log("clipboard already updated after mouseUp -> skip synthetic Cmd+C");
+                    return read_pasteboard_utf8(pb).filter(|s| !s.trim().is_empty());
+                }
+            }
+
             let snap = snapshot_macos_pasteboard(pb);
             if snap.aborted_huge {
                 return None;
@@ -2948,14 +3418,31 @@ fn read_via_clipboard(cmd_c_gen_at_up: u64, ctrl_c_gen_at_up: u64) -> Option<Str
             };
 
             let captured = read_pasteboard_utf8(pb);
+            let has_non_empty_text = captured
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let current_utis = if has_non_empty_text {
+                Vec::new()
+            } else {
+                read_pasteboard_first_item_utis(pb)
+            };
 
             // Never restore the old clipboard snapshot if the user pressed Cmd+C OR Ctrl+C
-            // at any point since `mouseUp` or if another pasteboard write landed concurrently.
+            // since `mouseUp`, if another pasteboard write landed concurrently, or if an
+            // external screenshot capture (e.g. CleanShot X PNG/TIFF) landed during the poll.
             let latest_count: isize = objc2::msg_send![pb, changeCount];
             let any_manual_copy = USER_CMD_C_GEN.load(Ordering::SeqCst) != cmd_c_gen_at_up
                 || USER_CTRL_C_GEN.load(Ordering::SeqCst) != ctrl_c_gen_at_up
                 || is_copy_chord_physically_down();
-            if !any_manual_copy && latest_count == probe_count {
+            if should_restore_clipboard_after_probe(
+                any_manual_copy,
+                probe_count,
+                latest_count,
+                captured.as_deref(),
+                &current_utis,
+                focused_app_name,
+            ) {
                 restore_macos_pasteboard(pb, snap);
             }
             captured.filter(|s| !s.trim().is_empty())
@@ -3569,5 +4056,110 @@ mod tests {
             &mut hist,
         );
         assert!(rejected.is_none());
+    }
+
+    #[test]
+    fn detects_screenshot_overlays_without_blocking_terminals_or_dimmers() {
+        assert!(is_known_screenshot_overlay_owner("CleanShot X"));
+        assert!(is_known_screenshot_overlay_owner("screencaptureui"));
+        assert!(is_known_screenshot_overlay_owner("Screenshot"));
+        assert!(is_known_screenshot_overlay_owner("截屏"));
+        assert!(is_known_screenshot_overlay_owner("Shottr"));
+        assert!(is_known_screenshot_overlay_owner("Snipaste"));
+        assert!(is_known_screenshot_overlay_owner("Xnip"));
+
+        assert!(!is_known_screenshot_overlay_owner("iTerm2"));
+        assert!(!is_known_screenshot_overlay_owner("agentero"));
+        assert!(!is_known_screenshot_overlay_owner("HazeOver"));
+        assert!(!is_known_screenshot_overlay_owner("MonitorControl"));
+        assert!(!is_known_screenshot_overlay_owner("Raycast"));
+    }
+
+    #[test]
+    fn excluded_app_matching_covers_overlay_owners_and_bundle_ids() {
+        let excluded = vec!["CleanShot X.app".to_string(), "iterm".to_string()];
+        assert!(is_any_app_identifier_excluded(
+            &["Google Chrome", "com.google.Chrome", "CleanShot X"],
+            &excluded
+        ));
+        assert!(is_any_app_identifier_excluded(
+            &["iTerm2", "com.googlecode.iterm2"],
+            &excluded
+        ));
+        assert!(!is_any_app_identifier_excluded(
+            &["agentero", "com.agentero.app"],
+            &excluded
+        ));
+    }
+
+    #[test]
+    fn never_overwrites_async_cleanshot_image_with_stale_pasteboard_snapshot() {
+        // 1. CleanShot X asynchronously writes PNG/TIFF during PickBar's 264ms Cmd+C poll
+        //    while `AXFocusedApplication` is still Chrome/Finder -> MUST NOT restore old clipboard!
+        let cleanshot_utis = vec![
+            "public.png".to_string(),
+            "Apple PNG pasteboard type".to_string(),
+            "public.tiff".to_string(),
+        ];
+        assert!(!should_restore_clipboard_after_probe(
+            false,
+            101,
+            101,
+            None,
+            &cleanshot_utis,
+            "Google Chrome"
+        ));
+
+        // 2. Explicit CleanShot custom UTI is protected even inside an image editor.
+        let tagged_utis = vec![
+            "com.cleanshot.image".to_string(),
+            "public.png".to_string(),
+        ];
+        assert!(!should_restore_clipboard_after_probe(
+            false,
+            101,
+            101,
+            None,
+            &tagged_utis,
+            "Preview"
+        ));
+
+        // 3. Graphics editor (Preview / Keynote) accidental shape/marquee copy on Cmd+C
+        //    still restores the user's prior clipboard cleanly.
+        assert!(should_restore_clipboard_after_probe(
+            false,
+            101,
+            101,
+            None,
+            &cleanshot_utis,
+            "Preview"
+        ));
+
+        // 4. Normal text probe restores the user's prior clipboard as usual unless
+        //    manual Cmd+C/Ctrl+C occurred or another process bumped changeCount again.
+        assert!(should_restore_clipboard_after_probe(
+            false,
+            101,
+            101,
+            Some("选中的论文段落"),
+            &[],
+            "agentero"
+        ));
+        assert!(!should_restore_clipboard_after_probe(
+            true,
+            101,
+            101,
+            Some("选中的论文段落"),
+            &[],
+            "agentero"
+        ));
+        assert!(!should_restore_clipboard_after_probe(
+            false,
+            101,
+            102,
+            Some("选中的论文段落"),
+            &[],
+            "agentero"
+        ));
     }
 }

@@ -35,9 +35,9 @@
    * 严禁将无过滤的合成 `Cmd+C`（`read_via_clipboard`）放回第一取词优先级：在 `agentero`（Electron + ProseMirror + KaTeX 编辑器）中，隐藏数学 `<textarea>` 会长期滞留在 `document.activeElement`，发送 `Cmd+C` 会被其劫持并写出旧公式（如 $$ \mathrm{Soft}(a,\theta)=\mathrm{sign}(a)\cdot\max(|a|-\theta,0), $$ ）。
    * 严禁把传统 `AXSelectedText` 放在 `AXSelectedTextMarkerRange` 之前，也严禁在内层 `<div contenteditable="true">`（`AXTextArea`）提前 `break` 停止向上遍历：Chromium 的 `AXTextArea` 基于 `CFRange` 切片扁平 `AXValue`，会被前文 KaTeX 零宽字符 `U+FEFF` 推偏 `+N` 个 UTF-16 码元。必须保持「按 PID 开启 `AXManualAccessibility` -> 向上遍历 14 层直达顶层 `AXWebArea` -> 优先 `AXSelectedTextMarkerRange`（`AXStringForTextMarkerRange` / `AXBoundsForTextMarkerRange`） -> 起止坐标 `AXStaticText` 叶节点校验与 `repair_shifted_ax_text_with_leaves` 偏移自愈 -> `heal_manual_copy_if_needed` 双向修复 GUI 应用 `Ctrl+C` 与被劫持 `Cmd+C`（终端应用放行 `SIGINT`）」。
 2. **浮动 `toolbar` 零抢焦点与悬浮层过滤（`tauri.conf.json`、`windows.rs`、`selection/macos.rs`）**：
-   * `toolbar` 必须保持 `"focusable": false`、`NSStatusWindowLevel (25)` 与 `[ns_window orderFrontRegardless]`，严禁调用 `win.show()` 或在拖拽握把时调用 `activateIgnoringOtherApps:`。
-   * `inspect_point_window_owner` 遍历窗口栈时，外部进程窗口仅在 `kCGWindowLayer == 0` 时才判定遮挡了 PickBar，严禁在 `layer != 0` 的第三方桌面悬浮层提前 `break`。
-   * `toolbar` 按钮固定顺序排列，默认纯白中性样式，仅由 `toolbar:cursor` 驱动 `.hovered` 蓝色悬停态，点击由原生 `NSEvent` 发射 `toolbar:native-click` 绕过 `WKFlippedView` 吞首击；外部点击 `OutsideClick` 必须无条件调用 `yield_focus_from_pinned_windows` 归还焦点。
+   * `toolbar` 必须保持 `"focusable": false`、`NSStatusWindowLevel (25)`、WindowServer 非激活面板属性（`NSPanel` 的 `NSWindowStyleMaskNonactivatingPanel` + `NSWindow` 的 `_setPreventsActivation: true`）与 `[ns_window orderFrontRegardless]`，严禁调用 `win.show()` 或在拖拽握把时调用 `activateIgnoringOtherApps:`。
+   * `inspect_point_window_owner` 遍历窗口栈时，外部进程窗口仅在 `kCGWindowLayer == 0` 时才判定遮挡了 PickBar（严禁在 `layer != 0` 的第三方桌面悬浮层提前 `break`）；同时识别 `layer > 0` 的第三方截图框选遮罩（如 `CleanShot X`、`screencaptureui`、`Shottr`、`Snipaste` 等）及松手即关闭的瞬态框选层，并在 `read_via_clipboard` 中校验 `mouseUp` 后的 `NSPasteboard.changeCount` 与异步写入的截图图片 UTI，严禁把旧剪贴板快照覆盖回刚截好的新截图上。
+   * `toolbar` 按钮固定顺序排列，默认纯白中性样式，仅由 `toolbar:cursor` 驱动 `.hovered` 蓝色悬停态，点击由原生 `NSEvent` 发射 `toolbar:native-click` 绕过 `WKFlippedView` 吞首击；外部点击 `OutsideClick` 先通过 `AXUIElementCopyElementAtPosition` 解析真实可点击窗口 PID（兼容 `iTerm2` F12 Hotkey Window、`Raycast` 等 `layer > 0` 悬浮窗），且 `yield_focus_from_pinned_windows` 仅在 PickBar 自身持有 `isActive` 或 `isKeyWindow` 时才向目标进程移交焦点，空闲态下严禁调用 `activateWithOptions:` 抢夺悬浮窗焦点。
 3. **TCC 权限静默原则（`lib.rs`、`SettingsView.tsx`）**：
    * 启动、轮询、划词、快捷键截图在缺少「辅助功能」或「屏幕录制」权限时必须静默跳过，严禁自动弹窗；仅允许在「偏好设置」内由用户点击 **`弹出系统授权`** 手动触发。
 

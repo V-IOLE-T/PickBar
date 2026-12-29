@@ -79,13 +79,23 @@ const MAX_RESULT_WIDTH = 3200
 const MIN_RESULT_HEIGHT = 200
 const MAX_RESULT_HEIGHT = 3600
 
-const COMMON_EXCLUDED_PRESETS = [
+const WINDOWS_EXCLUDED_PRESETS = [
   'Photoshop.exe',
   'WindowsTerminal.exe',
   'mstsc.exe',
   'obs64.exe',
   'WeChat.exe',
   'League of Legends.exe'
+]
+
+const MACOS_EXCLUDED_PRESETS = [
+  'CleanShot X',
+  'iTerm2',
+  'Terminal',
+  '1Password',
+  'Photoshop',
+  'OBS',
+  'WeChat'
 ]
 
 export function SettingsView() {
@@ -1221,7 +1231,11 @@ export function SettingsView() {
                 type="text"
                 className="text-input"
                 style={{ flex: 1 }}
-                placeholder="输入进程名，如 Photoshop.exe / Code.exe / WeChat"
+                placeholder={
+                  platform?.os === 'macos'
+                    ? '输入应用名或 Bundle ID，如 CleanShot X / iTerm2 / WeChat'
+                    : '输入进程名，如 Photoshop.exe / Code.exe / WeChat'
+                }
                 value={newExcluded}
                 onChange={(e) => setNewExcluded(e.target.value)}
               />
@@ -1233,19 +1247,21 @@ export function SettingsView() {
 
             <div className="preset-row">
               <span className="preset-label">常用快速屏蔽：</span>
-              {COMMON_EXCLUDED_PRESETS.filter(
-                (p) => !config.excludedApps.some((x) => x.toLowerCase() === p.toLowerCase())
-              ).map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className="chip"
-                  style={{ height: 23, fontSize: 11 }}
-                  onClick={() => addExcludedApp(preset)}
-                >
-                  + {preset}
-                </button>
-              ))}
+              {(platform?.os === 'macos' ? MACOS_EXCLUDED_PRESETS : WINDOWS_EXCLUDED_PRESETS)
+                .filter(
+                  (p) => !config.excludedApps.some((x) => x.toLowerCase() === p.toLowerCase())
+                )
+                .map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className="chip"
+                    style={{ height: 23, fontSize: 11 }}
+                    onClick={() => addExcludedApp(preset)}
+                  >
+                    + {preset}
+                  </button>
+                ))}
             </div>
           </section>
 
