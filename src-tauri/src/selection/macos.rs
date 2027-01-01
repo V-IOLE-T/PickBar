@@ -56,6 +56,8 @@ const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 /// CGEventField::kCGKeyboardEventKeycode
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+/// CGEventField::kCGEventSourceUnixProcessID (0 for physical HID hardware, >0 for synthetic CGEventPost)
+const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
 /// CGEventField::kCGEventSourceUserData
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 /// Tag stamped onto PickBar's synthetic Cmd+C / Cmd+V events so the HID tap can
@@ -195,6 +197,7 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRelease(cf: CFTypeRef);
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
@@ -955,33 +958,43 @@ extern "C" fn event_tap_callback(
             if user_data != PICKBAR_SYNTHETIC_EVENT_TAG {
                 let keycode =
                     unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+                let source_pid = unsafe {
+                    CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID)
+                };
                 if keycode == K_VK_ESCAPE {
                     ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                     let _ = ctx.tx.send(MacHookAction::Escape);
-                } else if keycode == K_VK_ANSI_C {
-                    let flags = unsafe { CGEventGetFlags(event) };
-                    let has_cmd_or_ctrl =
-                        (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL))
-                            != 0;
-                    let has_shift_or_alt =
-                        (flags & (K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_ALTERNATE))
-                            != 0;
-                    if has_cmd_or_ctrl && !has_shift_or_alt {
-                        USER_MANUAL_COPY_GEN.fetch_add(1, Ordering::SeqCst);
-                        let is_ctrl_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) == 0;
-                        if is_ctrl_only {
-                            USER_CTRL_C_GEN.fetch_add(1, Ordering::SeqCst);
+                } else if is_physical_keyboard_event(source_pid, user_data) {
+                    // Only genuine physical hardware keystrokes (`kCGEventSourceUnixProcessID == 0`)
+                    // count as manual user Cmd+C / Ctrl+C or selection-invalidating typing.
+                    // Synthetic Cmd+C events posted by other selection tools (PopClip, Bob,
+                    // Easydict, Doubao Desktop, Cherry Studio, Pot) carry `source_pid > 0` and
+                    // must NEVER spoof `USER_CMD_C_GEN` or trigger `ManualCopy` healing.
+                    if keycode == K_VK_ANSI_C {
+                        let flags = unsafe { CGEventGetFlags(event) };
+                        let has_cmd_or_ctrl =
+                            (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL))
+                                != 0;
+                        let has_shift_or_alt =
+                            (flags & (K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_ALTERNATE))
+                                != 0;
+                        if has_cmd_or_ctrl && !has_shift_or_alt {
+                            USER_MANUAL_COPY_GEN.fetch_add(1, Ordering::SeqCst);
+                            let is_ctrl_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) == 0;
+                            if is_ctrl_only {
+                                USER_CTRL_C_GEN.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                USER_CMD_C_GEN.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let _ = ctx.tx.send(MacHookAction::ManualCopy { is_ctrl_only });
                         } else {
-                            USER_CMD_C_GEN.fetch_add(1, Ordering::SeqCst);
+                            ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                         }
-                        let _ = ctx.tx.send(MacHookAction::ManualCopy { is_ctrl_only });
-                    } else {
+                    } else if !matches!(keycode, 54..=63) {
+                        // Any non-modifier physical keystroke (Cmd+A, arrows, typing) invalidates
+                        // the mouse selection so subsequent copies are never overwritten.
                         ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                     }
-                } else if !matches!(keycode, 54..=63) {
-                    // Any non-modifier keystroke (Cmd+A, arrows, typing) invalidates the
-                    // mouse selection so subsequent copies are never overwritten.
-                    ACTIVE_SELECTION_LIVE.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -1133,7 +1146,8 @@ pub fn start_listener(
                             debug_log("candidate skipped: missing Accessibility permission");
                             continue;
                         }
-                        let pb_before_candidate = read_current_pasteboard_change_count();
+                        let pre_pasteboard = read_pre_candidate_pasteboard();
+                        let pb_before_candidate = pre_pasteboard.change_count;
                         thread::sleep(Duration::from_millis(45));
                         if EVENT_GEN.load(Ordering::SeqCst) != gen_id {
                             debug_log("candidate aborted: superseded by newer input");
@@ -1180,7 +1194,8 @@ pub fn start_listener(
                         }
                         let selected = read_selected_text_macos(
                             Some(((down_x, down_y), (x, y))),
-                            Some(pb_before_candidate),
+                            Some(&pre_pasteboard),
+                            Some(gen_id),
                             &app_name,
                             cmd_c_gen_at_up,
                             ctrl_c_gen_at_up,
@@ -1288,7 +1303,8 @@ pub fn capture_selection_now() -> Option<SelectionPayload> {
     let cy = loc.y.round() as i32;
     let cmd_c_gen = USER_CMD_C_GEN.load(Ordering::SeqCst);
     let ctrl_c_gen = USER_CTRL_C_GEN.load(Ordering::SeqCst);
-    let (text, editable) = read_selected_text_macos(None, None, &app_name, cmd_c_gen, ctrl_c_gen)?;
+    let (text, editable) =
+        read_selected_text_macos(None, None, None, &app_name, cmd_c_gen, ctrl_c_gen)?;
     let clean = normalize_selected_text(&text)?;
     if let Some(src_pid) = frontmost_external_app_pid().or_else(external_pid_at_last_outside_click) {
         LAST_SELECTION_PID.store(src_pid, Ordering::SeqCst);
@@ -1302,17 +1318,30 @@ pub fn capture_selection_now() -> Option<SelectionPayload> {
     })
 }
 
+fn is_physical_keyboard_event(source_pid: i64, user_data: i64) -> bool {
+    user_data != PICKBAR_SYNTHETIC_EVENT_TAG && source_pid == 0
+}
+
 fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
     if cf_str.is_null() {
         return None;
     }
     unsafe {
+        if CFGetTypeID(cf_str) != CFStringGetTypeID() {
+            return None;
+        }
         let fast = CFStringGetCStringPtr(cf_str, K_CF_STRING_ENCODING_UTF8);
         if !fast.is_null() {
             return CStr::from_ptr(fast).to_str().ok().map(|s| s.to_string());
         }
         let len = CFStringGetLength(cf_str);
+        if len < 0 {
+            return None;
+        }
         let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+        if max_size <= 0 {
+            return None;
+        }
         let mut buf = vec![0u8; max_size as usize];
         if CFStringGetCString(
             cf_str,
@@ -2514,7 +2543,7 @@ fn reconcile_clipboard_and_ax_selection(
             has_verified_ax_bounds(ax_sel, drag_anchors) && !history.is_poisoned(&ax_sel.text);
         if !same_content && (history.is_poisoned(copied) || ax_verified) {
             history.poison(copied);
-            if ax_verified || !history.is_poisoned(&ax_sel.text) {
+            if ax_verified || (drag_anchors.is_none() && !history.is_poisoned(&ax_sel.text)) {
                 history.record_verified_ax(&ax_sel.text);
                 return Some((ax_sel.text.clone(), ax_sel.editable, true));
             }
@@ -2711,7 +2740,8 @@ fn is_non_text_ui_control_at_point(x: i32, y: i32) -> bool {
 ///    are filtered out and poisoned.
 fn read_selected_text_macos(
     drag_anchors: Option<((i32, i32), (i32, i32))>,
-    pb_before_candidate: Option<isize>,
+    pre_pasteboard: Option<&PreCandidatePasteboard>,
+    gen_id: Option<u64>,
     focused_app_name: &str,
     cmd_c_gen_at_up: u64,
     ctrl_c_gen_at_up: u64,
@@ -2748,7 +2778,8 @@ fn read_selected_text_macos(
         .unwrap_or(false);
 
     if let Some(copied) = read_via_clipboard(
-        pb_before_candidate,
+        pre_pasteboard,
+        gen_id,
         focused_app_name,
         cmd_c_gen_at_up,
         ctrl_c_gen_at_up,
@@ -3080,6 +3111,12 @@ unsafe fn restore_macos_pasteboard(pb: *mut AnyObject, snap: MacPasteboardSnapsh
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct PreCandidatePasteboard {
+    change_count: isize,
+    plain_text: Option<String>,
+}
+
 fn read_current_pasteboard_change_count() -> isize {
     unsafe {
         let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
@@ -3096,18 +3133,175 @@ fn read_current_pasteboard_change_count() -> isize {
     }
 }
 
-unsafe fn read_pasteboard_utf8(pb: *mut AnyObject) -> Option<String> {
-    let cf_utf8 = make_cf_string(b"public.utf8-plain-text\0");
-    let mut captured: Option<String> = None;
-    if !cf_utf8.is_null() {
-        let ns_str: *mut AnyObject =
-            objc2::msg_send![pb, stringForType: cf_utf8 as *mut AnyObject];
-        if !ns_str.is_null() {
-            captured = cf_string_to_rust(ns_str as CFStringRef);
+/// Lightweight snapshot of `changeCount` and small (`<= 32K` UTF-16 code units) plain
+/// text right at `mouseUp` (`t = 0ms`), before any third-party selection tool starts
+/// probing `NSPasteboard`.
+fn read_pre_candidate_pasteboard() -> PreCandidatePasteboard {
+    unsafe {
+        let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
+        let pb: *mut AnyObject = objc2::msg_send![objc2::class!(NSPasteboard), generalPasteboard];
+        let mut info = PreCandidatePasteboard {
+            change_count: -1,
+            plain_text: None,
+        };
+        if !pb.is_null() {
+            info.change_count = objc2::msg_send![pb, changeCount];
+            let cf_utf8 = make_cf_string(b"public.utf8-plain-text\0");
+            if !cf_utf8.is_null() {
+                let ns_str: *mut AnyObject =
+                    objc2::msg_send![pb, stringForType: cf_utf8 as *mut AnyObject];
+                if !ns_str.is_null()
+                    && CFGetTypeID(ns_str as CFTypeRef) == CFStringGetTypeID()
+                    && CFStringGetLength(ns_str as CFStringRef) <= 32_768
+                {
+                    info.plain_text = cf_string_to_rust(ns_str as CFStringRef);
+                }
+                CFRelease(cf_utf8);
+            }
         }
-        CFRelease(cf_utf8);
+        if !pool.is_null() {
+            let _: () = objc2::msg_send![pool, drain];
+        }
+        info
     }
-    captured
+}
+
+/// Detect short opaque hexadecimal / UUID / sentinel tokens (such as `4AA1C82C5F9A`
+/// written by concurrent selection helpers right before `Cmd+C`, or internal object IDs).
+fn looks_like_opaque_hex_or_uuid_token(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let upper = t.to_ascii_uppercase();
+    if upper.starts_with("__PICKBAR")
+        || upper.starts_with("EZTEST_")
+        || upper.starts_with("__POPCLIP")
+        || upper.starts_with("__SENTINEL")
+    {
+        return true;
+    }
+    // Standard 8-4-4-4-12 UUID
+    if t.len() == 36 {
+        let bytes = t.as_bytes();
+        let hyphens_ok =
+            bytes[8] == b'-' && bytes[13] == b'-' && bytes[18] == b'-' && bytes[23] == b'-';
+        if hyphens_ok
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    // Contiguous uniform-case mixed hex token of length 8..=64 (e.g. `4AA1C82C5F9A`).
+    // Requires at least one digit `0-9` AND at least one hex letter `A-F` in uniform case
+    // so pure numbers (`123456789012`), English words (`DEADBEEF`, `FEEDBACK`), and
+    // mixed-case identifiers (`CafeBabe1234`) are never flagged.
+    if (8..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let has_digit = t.bytes().any(|b| b.is_ascii_digit());
+        let has_upper_hex = t.bytes().any(|b| (b'A'..=b'F').contains(&b));
+        let has_lower_hex = t.bytes().any(|b| (b'a'..=b'f').contains(&b));
+        if has_digit && (has_upper_hex ^ has_lower_hex) {
+            return true;
+        }
+    }
+    false
+}
+
+fn choose_best_pasteboard_text(
+    plain_text: Option<String>,
+    rtf_text: Option<String>,
+) -> Option<String> {
+    let plain_clean = plain_text.filter(|s| !s.trim().is_empty());
+    let rtf_clean = rtf_text.filter(|s| !s.trim().is_empty());
+    match (plain_clean, rtf_clean) {
+        (Some(plain), Some(rtf)) => {
+            if looks_like_opaque_hex_or_uuid_token(&plain)
+                && !looks_like_opaque_hex_or_uuid_token(&rtf)
+                && collapse_non_ws(&plain) != collapse_non_ws(&rtf)
+            {
+                Some(rtf)
+            } else {
+                Some(plain)
+            }
+        }
+        (Some(plain), None) => Some(plain),
+        (None, Some(rtf)) => Some(rtf),
+        (None, None) => None,
+    }
+}
+
+unsafe fn read_pasteboard_plain_string(pb: *mut AnyObject) -> Option<String> {
+    for uti_bytes in [
+        &b"public.utf8-plain-text\0"[..],
+        &b"NSStringPboardType\0"[..],
+        &b"public.utf16-plain-text\0"[..],
+    ] {
+        let cf_uti = make_cf_string(uti_bytes);
+        if cf_uti.is_null() {
+            continue;
+        }
+        let ns_str: *mut AnyObject =
+            objc2::msg_send![pb, stringForType: cf_uti as *mut AnyObject];
+        CFRelease(cf_uti);
+        if !ns_str.is_null() {
+            if let Some(s) = cf_string_to_rust(ns_str as CFStringRef).filter(|v| !v.trim().is_empty())
+            {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn read_pasteboard_rtf_string(pb: *mut AnyObject) -> Option<String> {
+    let cf_rtf = make_cf_string(b"public.rtf\0");
+    if cf_rtf.is_null() {
+        return None;
+    }
+    let data_obj: *mut AnyObject = objc2::msg_send![pb, dataForType: cf_rtf as *mut AnyObject];
+    CFRelease(cf_rtf);
+    if data_obj.is_null() {
+        return None;
+    }
+    let len: usize = objc2::msg_send![data_obj, length];
+    if len == 0 || len > 4 * 1024 * 1024 {
+        return None;
+    }
+    let alloc_obj: *mut AnyObject = objc2::msg_send![objc2::class!(NSAttributedString), alloc];
+    if alloc_obj.is_null() {
+        return None;
+    }
+    let doc_attrs: *mut *mut AnyObject = ptr::null_mut();
+    let attr_str: *mut AnyObject =
+        objc2::msg_send![alloc_obj, initWithRTF: data_obj, documentAttributes: doc_attrs];
+    if attr_str.is_null() {
+        return None;
+    }
+    let ns_str: *mut AnyObject = objc2::msg_send![attr_str, string];
+    let out = if !ns_str.is_null() {
+        cf_string_to_rust(ns_str as CFStringRef)
+    } else {
+        None
+    };
+    let _: () = objc2::msg_send![attr_str, release];
+    out
+}
+
+unsafe fn read_pasteboard_utf8(pb: *mut AnyObject) -> Option<String> {
+    let plain = read_pasteboard_plain_string(pb);
+    let need_rtf_check = match plain {
+        None => true,
+        Some(ref s) => looks_like_opaque_hex_or_uuid_token(s),
+    };
+    let rtf = if need_rtf_check {
+        read_pasteboard_rtf_string(pb)
+    } else {
+        None
+    };
+    choose_best_pasteboard_text(plain, rtf)
 }
 
 unsafe fn write_utf8_to_pasteboard_obj(pb: *mut AnyObject, text: &str) {
@@ -3223,9 +3417,53 @@ fn is_graphics_or_image_editor_app(app_name: &str) -> bool {
     .any(|kw| lower == *kw || lower.contains(kw))
 }
 
-/// Detect whether a non-text pasteboard write that landed during PickBar's `264ms`
-/// `Cmd+C` poll window came from an external screenshot capture utility (such as
-/// CleanShot X asynchronously finishing PNG/TIFF encoding right after `mouseUp`).
+/// Identify `nspasteboard.org` / clipboard-utility transient & auto-generated markers.
+/// Foreground document apps (WPS Office, Word, Chrome, Preview, terminals) NEVER attach
+/// these markers on a native Copy, whereas third-party selection/clipboard tools (PopClip,
+/// Bob, Easydict, PickBar, Maccy) attach them to probe sentinels and restored snapshots.
+fn utis_have_transient_or_autogen_marker(utis: &[String]) -> bool {
+    utis.iter().any(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "org.nspasteboard.transienttype"
+                | "org.nspasteboard.autogeneratedtype"
+                | "org.nspasteboard.restoredtype"
+                | "de.petermaurer.transientpasteboardtype"
+                | "com.typeit4me.clipping"
+                | "pasteboard generator type"
+        )
+    })
+}
+
+/// Check whether `utis` contain rich document/editor representations (RTF, HTML, Office/WPS
+/// XML, PDF, attributed strings) that plain `clipboard.writeText(sentinel)` probes never write.
+fn utis_have_rich_document_payload(utis: &[String]) -> bool {
+    if utis_have_transient_or_autogen_marker(utis) {
+        return false;
+    }
+    utis.iter().any(|raw| {
+        let u = raw.trim().to_ascii_lowercase();
+        u.contains("rtf")
+            || u.contains("html")
+            || u.contains("kingsoft")
+            || u.contains("wps")
+            || u.contains("openxmlformats")
+            || u.contains("microsoft")
+            || u.contains("iwork")
+            || u.contains("pdf")
+            || u.contains("attributed-string")
+            || u.contains("webarchive")
+            || u.contains("chromium.web-custom-data")
+    })
+}
+
+fn is_likely_probe_sentinel(text: &str, utis: &[String]) -> bool {
+    !utis_have_rich_document_payload(utis) && looks_like_opaque_hex_or_uuid_token(text)
+}
+
+/// Detect whether a non-text pasteboard write that landed during PickBar's `Cmd+C`
+/// poll window came from an external screenshot capture utility (such as CleanShot X
+/// asynchronously finishing PNG/TIFF encoding right after `mouseUp`).
 fn utis_look_like_external_screenshot(utis: &[String], focused_app_name: &str) -> bool {
     if utis.is_empty() {
         return false;
@@ -3277,6 +3515,9 @@ fn utis_look_like_external_screenshot(utis: &[String], focused_app_name: &str) -
             || u.contains("figma")
             || u.contains("sketch")
             || u.contains("openxmlformats")
+            || u.contains("kingsoft")
+            || u.contains("wps")
+            || u.contains("microsoft")
         {
             has_non_raster_payload = true;
         }
@@ -3284,6 +3525,121 @@ fn utis_look_like_external_screenshot(utis: &[String], focused_app_name: &str) -
     has_raster_image
         && !has_non_raster_payload
         && !is_graphics_or_image_editor_app(focused_app_name)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreProbePasteboardDecision {
+    Unchanged,
+    AbortExternalScreenshot,
+    AcceptTerminalAutoCopy(String),
+    SettleConcurrentProbe,
+}
+
+/// Pure decision helper (unit-tested below): when `NSPasteboard.changeCount` already
+/// changed between `mouseUp` (`baseline`) and `read_via_clipboard` entry (`pre_probe_count`),
+/// decide whether to abort for an external screenshot, accept a genuine terminal copy-on-select,
+/// or wait for a concurrent third-party selection tool's probe/restore cycle to settle.
+///
+/// Never blindly returns `current_text` in non-terminal apps (like WPS Office), because
+/// concurrent selection tools write transient hex sentinels (e.g. `4AA1C82C5F9A`) or restore
+/// the pre-selection clipboard during PickBar's `45ms` pre-sleep.
+fn classify_pre_probe_pasteboard_change(
+    baseline: Option<isize>,
+    pre_probe_count: isize,
+    current_text: Option<&str>,
+    current_utis: &[String],
+    focused_app_name: &str,
+) -> PreProbePasteboardDecision {
+    let Some(base) = baseline.filter(|&c| c >= 0) else {
+        return PreProbePasteboardDecision::Unchanged;
+    };
+    if pre_probe_count == base {
+        return PreProbePasteboardDecision::Unchanged;
+    }
+    let non_empty_text = current_text.map(str::trim).filter(|s| !s.is_empty());
+    if non_empty_text.is_none() && utis_look_like_external_screenshot(current_utis, focused_app_name)
+    {
+        return PreProbePasteboardDecision::AbortExternalScreenshot;
+    }
+    if is_terminal_app_name(focused_app_name)
+        && pre_probe_count == base + 1
+        && !utis_have_transient_or_autogen_marker(current_utis)
+    {
+        if let Some(txt) = non_empty_text {
+            if !is_likely_probe_sentinel(txt, current_utis) {
+                return PreProbePasteboardDecision::AcceptTerminalAutoCopy(txt.to_string());
+            }
+        }
+    }
+    PreProbePasteboardDecision::SettleConcurrentProbe
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PollCandidateVerdict {
+    AbortExternalScreenshot,
+    IgnoreTransientOrEmpty,
+    AcceptImmediately(String),
+    HoldForStability {
+        text: String,
+        required_stable_ticks: u8,
+    },
+}
+
+/// Pure decision helper (unit-tested below): classify a pasteboard write observed while
+/// polling after PickBar's synthetic `Cmd+C`.
+fn evaluate_polled_pasteboard_candidate(
+    captured_text: Option<&str>,
+    utis: &[String],
+    focused_app_name: &str,
+    pre_candidate_plain: Option<&str>,
+    hops_since_cmd_c: usize,
+) -> PollCandidateVerdict {
+    let trimmed = captured_text.map(str::trim).filter(|s| !s.is_empty());
+    let Some(txt) = trimmed else {
+        if utis_look_like_external_screenshot(utis, focused_app_name) {
+            return PollCandidateVerdict::AbortExternalScreenshot;
+        }
+        return PollCandidateVerdict::IgnoreTransientOrEmpty;
+    };
+
+    // Transient/AutoGenerated writes come from concurrent selection/clipboard tools
+    // (sentinels or snapshot restores), never from the foreground app's native Copy.
+    if utis_have_transient_or_autogen_marker(utis) {
+        return PollCandidateVerdict::IgnoreTransientOrEmpty;
+    }
+
+    // If multiple pasteboard hops occurred during our poll and a plain-text-only write
+    // landed back on the exact pre-mouseUp clipboard string (including an old hex token),
+    // it is an unmarked restore from a concurrent selection helper rather than the newly
+    // selected text.
+    if hops_since_cmd_c >= 2
+        && !utis_have_rich_document_payload(utis)
+        && pre_candidate_plain
+            .map(|old| collapse_non_ws(old) == collapse_non_ws(txt))
+            .unwrap_or(false)
+    {
+        return PollCandidateVerdict::IgnoreTransientOrEmpty;
+    }
+
+    // Unmarked hex/UUID sentinel written via `clipboard.writeText(...)` by a concurrent
+    // selection helper: hold for 5 ticks (`60ms`) so the foreground app's real Copy write
+    // (or the helper's restore) supersedes it, while still allowing a genuine single-hop
+    // plain-text copy of a hex string if nothing else touches the pasteboard.
+    if is_likely_probe_sentinel(txt, utis) {
+        return PollCandidateVerdict::HoldForStability {
+            text: txt.to_string(),
+            required_stable_ticks: 5,
+        };
+    }
+
+    if utis_have_rich_document_payload(utis) {
+        return PollCandidateVerdict::AcceptImmediately(txt.to_string());
+    }
+
+    PollCandidateVerdict::HoldForStability {
+        text: txt.to_string(),
+        required_stable_ticks: 1,
+    }
 }
 
 /// Pure decision helper (unit-tested below): after `send_cmd_key(8)` saw `changeCount`
@@ -3338,8 +3694,15 @@ unsafe fn read_pasteboard_first_item_utis(pb: *mut AnyObject) -> Vec<String> {
     out
 }
 
+fn is_candidate_superseded(gen_id: Option<u64>) -> bool {
+    gen_id
+        .map(|gid| EVENT_GEN.load(Ordering::SeqCst) != gid)
+        .unwrap_or(false)
+}
+
 fn read_via_clipboard(
-    pb_before_candidate: Option<isize>,
+    pre_pasteboard: Option<&PreCandidatePasteboard>,
+    gen_id: Option<u64>,
     focused_app_name: &str,
     cmd_c_gen_at_up: u64,
     ctrl_c_gen_at_up: u64,
@@ -3357,6 +3720,15 @@ fn read_via_clipboard(
         }
         thread::sleep(Duration::from_millis(14));
     }
+
+    if is_candidate_superseded(gen_id) {
+        return None;
+    }
+
+    let baseline_count = pre_pasteboard.map(|p| p.change_count);
+    let pre_plain_opt = pre_pasteboard
+        .and_then(|p| p.plain_text.as_deref())
+        .filter(|s| !s.trim().is_empty());
 
     unsafe {
         let pool: *mut AnyObject = objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
@@ -3383,15 +3755,117 @@ fn read_via_clipboard(
                 }
             }
 
-            // If another process ALREADY modified NSPasteboard right after `mouseUp`
-            // before PickBar sent any synthetic Cmd+C (e.g. CleanShot X writing a PNG
-            // screenshot, or iTerm2 `Copy to pasteboard on selection` writing terminal
-            // text), never clobber it with a synthetic Cmd+C or old snapshot restore.
             let pre_probe_count: isize = objc2::msg_send![pb, changeCount];
-            if let Some(baseline) = pb_before_candidate.filter(|&c| c >= 0) {
-                if pre_probe_count != baseline {
-                    debug_log("clipboard already updated after mouseUp -> skip synthetic Cmd+C");
-                    return read_pasteboard_utf8(pb).filter(|s| !s.trim().is_empty());
+            let pre_utis = if baseline_count.filter(|&c| c >= 0) != Some(pre_probe_count) {
+                read_pasteboard_first_item_utis(pb)
+            } else {
+                Vec::new()
+            };
+            let pre_text = if baseline_count.filter(|&c| c >= 0) != Some(pre_probe_count) {
+                read_pasteboard_utf8(pb)
+            } else {
+                None
+            };
+
+            match classify_pre_probe_pasteboard_change(
+                baseline_count,
+                pre_probe_count,
+                pre_text.as_deref(),
+                &pre_utis,
+                focused_app_name,
+            ) {
+                PreProbePasteboardDecision::Unchanged => {}
+                PreProbePasteboardDecision::AbortExternalScreenshot => {
+                    debug_log("external screenshot updated clipboard after mouseUp -> skip Cmd+C");
+                    return None;
+                }
+                PreProbePasteboardDecision::AcceptTerminalAutoCopy(txt) => {
+                    debug_log("terminal copy-on-select detected -> accept without synthetic Cmd+C");
+                    return Some(txt);
+                }
+                PreProbePasteboardDecision::SettleConcurrentProbe => {
+                    debug_log("concurrent pasteboard activity after mouseUp -> waiting to settle");
+                    let mut observed_rich_copy: Option<String> = None;
+                    if !utis_have_transient_or_autogen_marker(&pre_utis)
+                        && utis_have_rich_document_payload(&pre_utis)
+                    {
+                        if let Some(ref t) = pre_text {
+                            if !t.trim().is_empty()
+                                && !looks_like_opaque_hex_or_uuid_token(t)
+                                && pre_plain_opt
+                                    .map(|old| collapse_non_ws(old) != collapse_non_ws(t))
+                                    .unwrap_or(true)
+                            {
+                                observed_rich_copy = Some(t.clone());
+                            }
+                        }
+                    }
+
+                    let mut last_c = pre_probe_count;
+                    let mut stable_ticks = 0u8;
+                    for _ in 0..12 {
+                        thread::sleep(Duration::from_millis(14));
+                        if is_candidate_superseded(gen_id) {
+                            return None;
+                        }
+                        let c_now: isize = objc2::msg_send![pb, changeCount];
+                        if c_now != last_c {
+                            last_c = c_now;
+                            stable_ticks = 0;
+                            let tick_utis = read_pasteboard_first_item_utis(pb);
+                            let tick_text = read_pasteboard_utf8(pb);
+                            let has_txt = tick_text
+                                .as_deref()
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false);
+                            if !has_txt
+                                && utis_look_like_external_screenshot(&tick_utis, focused_app_name)
+                            {
+                                return None;
+                            }
+                            if !utis_have_transient_or_autogen_marker(&tick_utis)
+                                && utis_have_rich_document_payload(&tick_utis)
+                            {
+                                if let Some(t) = tick_text.filter(|s| !s.trim().is_empty()) {
+                                    if !looks_like_opaque_hex_or_uuid_token(&t)
+                                        && pre_plain_opt
+                                            .map(|old| collapse_non_ws(old) != collapse_non_ws(&t))
+                                            .unwrap_or(true)
+                                    {
+                                        observed_rich_copy = Some(t);
+                                    }
+                                }
+                            }
+                        } else {
+                            stable_ticks += 1;
+                            if stable_ticks >= 3 {
+                                break;
+                            }
+                        }
+                    }
+
+                    let settled_utis = read_pasteboard_first_item_utis(pb);
+                    let settled_text = read_pasteboard_utf8(pb);
+                    let settled_has_txt = settled_text
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !settled_has_txt
+                        && utis_look_like_external_screenshot(&settled_utis, focused_app_name)
+                    {
+                        return None;
+                    }
+                    if let Some(rich_txt) = observed_rich_copy {
+                        let restored_away = utis_have_transient_or_autogen_marker(&settled_utis)
+                            || settled_text
+                                .as_deref()
+                                .map(|s| collapse_non_ws(s) != collapse_non_ws(&rich_txt))
+                                .unwrap_or(true);
+                        if restored_away {
+                            debug_log("reused verified rich document copy from settled concurrent probe");
+                            return Some(rich_txt);
+                        }
+                    }
                 }
             }
 
@@ -3400,38 +3874,93 @@ fn read_via_clipboard(
                 return None;
             }
 
-            let initial_count: isize = objc2::msg_send![pb, changeCount];
-            send_cmd_key(8); // 'C'
+            let mut captured_selection: Option<(String, isize)> = None;
+            for attempt in 0..2 {
+                if is_candidate_superseded(gen_id) {
+                    return None;
+                }
+                let initial_count: isize = objc2::msg_send![pb, changeCount];
+                send_cmd_key(8); // 'C'
 
-            let mut matched_count: Option<isize> = None;
-            for _ in 0..22 {
-                thread::sleep(Duration::from_millis(12));
-                let now_count: isize = objc2::msg_send![pb, changeCount];
-                if now_count != initial_count {
-                    matched_count = Some(now_count);
+                let mut last_seen_count = initial_count;
+                let mut hops_since_cmd_c = 0usize;
+                let mut saw_concurrent_interference = false;
+                let mut held_candidate: Option<(String, isize, u8, u8)> = None;
+
+                for _ in 0..24 {
+                    thread::sleep(Duration::from_millis(12));
+                    let now_count: isize = objc2::msg_send![pb, changeCount];
+                    if now_count != last_seen_count {
+                        last_seen_count = now_count;
+                        hops_since_cmd_c += 1;
+                        if held_candidate.is_some() {
+                            saw_concurrent_interference = true;
+                            held_candidate = None;
+                        }
+                        let cand_utis = read_pasteboard_first_item_utis(pb);
+                        let cand_text = read_pasteboard_utf8(pb);
+                        match evaluate_polled_pasteboard_candidate(
+                            cand_text.as_deref(),
+                            &cand_utis,
+                            focused_app_name,
+                            pre_plain_opt,
+                            hops_since_cmd_c,
+                        ) {
+                            PollCandidateVerdict::AbortExternalScreenshot => {
+                                return None;
+                            }
+                            PollCandidateVerdict::IgnoreTransientOrEmpty => {
+                                saw_concurrent_interference = true;
+                            }
+                            PollCandidateVerdict::AcceptImmediately(txt) => {
+                                captured_selection = Some((txt, now_count));
+                                break;
+                            }
+                            PollCandidateVerdict::HoldForStability {
+                                text,
+                                required_stable_ticks,
+                            } => {
+                                if required_stable_ticks > 1 {
+                                    saw_concurrent_interference = true;
+                                }
+                                held_candidate = Some((text, now_count, 0, required_stable_ticks));
+                            }
+                        }
+                    } else if let Some((ref txt, cand_count, ref mut stable, req)) = held_candidate
+                    {
+                        *stable += 1;
+                        if *stable >= req {
+                            // Only accept a multi-tick held sentinel if zero other hops occurred
+                            // (meaning the user genuinely selected a hex token in a plain-text view).
+                            let reject_stale_sentinel = req > 1 && hops_since_cmd_c > 1;
+                            if !reject_stale_sentinel {
+                                captured_selection = Some((txt.clone(), cand_count));
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if captured_selection.is_some() || attempt == 1 || !saw_concurrent_interference {
                     break;
                 }
+                debug_log("concurrent pasteboard interference during Cmd+C -> retrying once");
+                thread::sleep(Duration::from_millis(24));
             }
 
-            let Some(probe_count) = matched_count else {
+            let Some((captured, probe_count)) = captured_selection else {
                 return None;
-            };
-
-            let captured = read_pasteboard_utf8(pb);
-            let has_non_empty_text = captured
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            let current_utis = if has_non_empty_text {
-                Vec::new()
-            } else {
-                read_pasteboard_first_item_utis(pb)
             };
 
             // Never restore the old clipboard snapshot if the user pressed Cmd+C OR Ctrl+C
             // since `mouseUp`, if another pasteboard write landed concurrently, or if an
             // external screenshot capture (e.g. CleanShot X PNG/TIFF) landed during the poll.
             let latest_count: isize = objc2::msg_send![pb, changeCount];
+            let current_utis = if captured.trim().is_empty() {
+                read_pasteboard_first_item_utis(pb)
+            } else {
+                Vec::new()
+            };
             let any_manual_copy = USER_CMD_C_GEN.load(Ordering::SeqCst) != cmd_c_gen_at_up
                 || USER_CTRL_C_GEN.load(Ordering::SeqCst) != ctrl_c_gen_at_up
                 || is_copy_chord_physically_down();
@@ -3439,13 +3968,13 @@ fn read_via_clipboard(
                 any_manual_copy,
                 probe_count,
                 latest_count,
-                captured.as_deref(),
+                Some(captured.as_str()),
                 &current_utis,
                 focused_app_name,
             ) {
                 restore_macos_pasteboard(pb, snap);
             }
-            captured.filter(|s| !s.trim().is_empty())
+            Some(captured).filter(|s| !s.trim().is_empty())
         })();
 
         if !pool.is_null() {
@@ -4161,5 +4690,192 @@ mod tests {
             &[],
             "agentero"
         ));
+    }
+
+    #[test]
+    fn filters_foreign_synthetic_cmd_c_from_physical_user_copy() {
+        // Real hardware keyboard press (`kCGEventSourceUnixProcessID == 0`).
+        assert!(is_physical_keyboard_event(0, 0));
+        // Synthetic Cmd+C posted by another selection app (`PopClip`, `Bob`, `Doubao`, etc. -> `pid > 0`).
+        assert!(!is_physical_keyboard_event(4821, 0));
+        // PickBar's own synthetic Cmd+C / Cmd+V tag.
+        assert!(!is_physical_keyboard_event(0, PICKBAR_SYNTHETIC_EVENT_TAG));
+        assert!(!is_physical_keyboard_event(1234, PICKBAR_SYNTHETIC_EVENT_TAG));
+    }
+
+    #[test]
+    fn detects_opaque_hex_sentinels_without_flagging_normal_words_or_numbers() {
+        assert!(looks_like_opaque_hex_or_uuid_token("4AA1C82C5F9A"));
+        assert!(looks_like_opaque_hex_or_uuid_token("4aa1c82c5f9a"));
+        assert!(looks_like_opaque_hex_or_uuid_token(
+            "550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(looks_like_opaque_hex_or_uuid_token("EZTEST_SENTINEL"));
+
+        // Pure digits, English words made of A-F letters, mixed-case IDs, and CJK prose must NOT trigger.
+        assert!(!looks_like_opaque_hex_or_uuid_token("123456789012"));
+        assert!(!looks_like_opaque_hex_or_uuid_token("DEADBEEF"));
+        assert!(!looks_like_opaque_hex_or_uuid_token("FEEDBACK"));
+        assert!(!looks_like_opaque_hex_or_uuid_token("CafeBabe1234"));
+        assert!(!looks_like_opaque_hex_or_uuid_token(
+            "现有船舶设备状态监测系统通常采用图形化人机交互方式"
+        ));
+    }
+
+    #[test]
+    fn prefers_rtf_prose_when_plain_text_is_opaque_hex_token() {
+        let prose = "现有船舶设备状态监测系统通常采用图形化人机交互方式".to_string();
+        assert_eq!(
+            choose_best_pasteboard_text(Some("4AA1C82C5F9A".to_string()), Some(prose.clone())),
+            Some(prose.clone())
+        );
+        // Normal plain text is preserved directly without RTF override.
+        assert_eq!(
+            choose_best_pasteboard_text(Some(prose.clone()), Some("其他内容".to_string())),
+            Some(prose)
+        );
+        // Empty plain text falls back to RTF text.
+        assert_eq!(
+            choose_best_pasteboard_text(None, Some("RTF 回退正文".to_string())),
+            Some("RTF 回退正文".to_string())
+        );
+    }
+
+    #[test]
+    fn wps_concurrent_selection_tool_sentinel_never_short_circuits_cmd_c() {
+        let plain_utis = vec![
+            "public.utf8-plain-text".to_string(),
+            "NSStringPboardType".to_string(),
+        ];
+        // 1. Concurrent selection app wrote sentinel `4AA1C82C5F9A` (or restored old clipboard)
+        //    during PickBar's 45ms pre-sleep in WPS Office -> MUST wait & probe, NEVER return sentinel!
+        assert_eq!(
+            classify_pre_probe_pasteboard_change(
+                Some(500),
+                501,
+                Some("4AA1C82C5F9A"),
+                &plain_utis,
+                "论文初稿.docx - WPS Office",
+            ),
+            PreProbePasteboardDecision::SettleConcurrentProbe
+        );
+        assert_eq!(
+            classify_pre_probe_pasteboard_change(
+                Some(500),
+                502,
+                Some("旧剪贴板文本"),
+                &plain_utis,
+                "WPS Office",
+            ),
+            PreProbePasteboardDecision::SettleConcurrentProbe
+        );
+
+        // 2. CleanShot X async PNG write still aborts immediately without sending Cmd+C.
+        let cleanshot_utis = vec!["public.png".to_string(), "public.tiff".to_string()];
+        assert_eq!(
+            classify_pre_probe_pasteboard_change(
+                Some(500),
+                501,
+                None,
+                &cleanshot_utis,
+                "WPS Office",
+            ),
+            PreProbePasteboardDecision::AbortExternalScreenshot
+        );
+
+        // 3. Genuine single-hop non-transient terminal copy-on-select in iTerm2 still fast-paths,
+        //    while transient/sentinel writes in iTerm2 still settle & probe.
+        assert_eq!(
+            classify_pre_probe_pasteboard_change(
+                Some(500),
+                501,
+                Some("cargo test --offline"),
+                &plain_utis,
+                "iTerm2",
+            ),
+            PreProbePasteboardDecision::AcceptTerminalAutoCopy("cargo test --offline".to_string())
+        );
+        let transient_utis = vec![
+            "public.utf8-plain-text".to_string(),
+            "org.nspasteboard.TransientType".to_string(),
+        ];
+        assert_eq!(
+            classify_pre_probe_pasteboard_change(
+                Some(500),
+                501,
+                Some("4AA1C82C5F9A"),
+                &transient_utis,
+                "iTerm2",
+            ),
+            PreProbePasteboardDecision::SettleConcurrentProbe
+        );
+    }
+
+    #[test]
+    fn cmd_c_poll_ignores_transient_and_sentinel_writes_until_wps_rich_copy_arrives() {
+        let transient_sentinel_utis = vec![
+            "public.utf8-plain-text".to_string(),
+            "org.nspasteboard.TransientType".to_string(),
+            "org.nspasteboard.AutoGeneratedType".to_string(),
+        ];
+        // PopClip / Bob / Easydict transient sentinel or restore is ignored immediately.
+        assert_eq!(
+            evaluate_polled_pasteboard_candidate(
+                Some("4AA1C82C5F9A"),
+                &transient_sentinel_utis,
+                "WPS Office",
+                Some("旧剪贴板"),
+                1,
+            ),
+            PollCandidateVerdict::IgnoreTransientOrEmpty
+        );
+
+        // Unmarked plain-text sentinel `4AA1C82C5F9A` is held for 5 ticks (60ms) rather than
+        // breaking immediately on tick 1.
+        let plain_utis = vec!["public.utf8-plain-text".to_string()];
+        assert_eq!(
+            evaluate_polled_pasteboard_candidate(
+                Some("4AA1C82C5F9A"),
+                &plain_utis,
+                "WPS Office",
+                Some("旧剪贴板"),
+                1,
+            ),
+            PollCandidateVerdict::HoldForStability {
+                text: "4AA1C82C5F9A".to_string(),
+                required_stable_ticks: 5,
+            }
+        );
+
+        // WPS Writer's actual rich copy (`public.rtf` + `public.utf8-plain-text`) is accepted
+        // immediately on arrival with zero extra wait.
+        let wps_rich_utis = vec![
+            "public.rtf".to_string(),
+            "public.utf8-plain-text".to_string(),
+            "com.kingsoft.wps.doc".to_string(),
+        ];
+        let wps_prose = "现有船舶设备状态监测系统通常采用图形化人机交互方式";
+        assert_eq!(
+            evaluate_polled_pasteboard_candidate(
+                Some(wps_prose),
+                &wps_rich_utis,
+                "WPS Office",
+                Some("4AA1C82C5F9A"),
+                2,
+            ),
+            PollCandidateVerdict::AcceptImmediately(wps_prose.to_string())
+        );
+
+        // Unmarked multi-hop restore back to pre-mouseUp plain clipboard is ignored.
+        assert_eq!(
+            evaluate_polled_pasteboard_candidate(
+                Some("4AA1C82C5F9A"),
+                &plain_utis,
+                "WPS Office",
+                Some("4AA1C82C5F9A"),
+                3,
+            ),
+            PollCandidateVerdict::IgnoreTransientOrEmpty
+        );
     }
 }
